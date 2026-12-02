@@ -1,5 +1,9 @@
 # Xiaomi Pad 5 Pro (`elish`) Linux 6.18.32 主线内核与澎湃 OS 4 适配工程
 
+<p align="left">
+  <b>简体中文</b> · <a href="README.en.md">English</a>
+</p>
+
 面向小米平板 5 Pro Wi-Fi（代号 `elish`，型号 `M2105K81AC`，骁龙 870 / `SM8250`）的 **Linux 6.18.32 主线内核** 与用户态硬件抽象层桥接工程。
 
 在不修改平板原厂 `/system`、`/vendor`、`/mnt/vendor/persist`、`/data` 任何持久化分区的前提下，仅通过 `boot`、`vendor_boot`、`dtbo` 三个启动分区即可在原厂 **Xiaomi HyperOS 4（`OS4.0.0.42.XPYCNXM` / Android 17）** 系统上直接冷启动进入桌面，完成双路 120Hz 显示、触控与手写笔、8 扬声器外放、前后置相机、Wi-Fi 6、澎湃妙享跨屏协同、蓝牙、45 路传感器及锁屏密码/小米云服务等日常核心功能闭环，并支持随时一键无损切回原厂 Linux 4.19 内核。
@@ -8,21 +12,45 @@
 
 ## 一、实机运行截图
 
+> 以下截图均来自运行 Linux `6.18.32-elish-6.18-exp` 的小米平板 5 Pro 真机，涉及账号、地区与 Wi-Fi 名称的局部区域已做隐私打码处理。
+
 <table>
   <tr>
-    <td align="center" width="52%">
+    <td align="center" width="46%" rowspan="2">
       <img src="docs/images/about-device-kernel-6.18.32.png" alt="澎湃 OS 4 全部参数与 Linux 6.18.32 内核信息" width="100%" />
       <br />
-      <sub><b>设置 -> 我的设备 -> 全部参数与信息</b><br />HyperOS <code>4.0.0.42.XPYCNXM</code> · Android 17 · 内核 <code>6.18.32-elish-6.18-exp</code>（账号区域已脱敏）</sub>
+      <sub><b>设置 -> 我的设备 -> 全部参数与信息</b><br />HyperOS <code>4.0.0.42.XPYCNXM</code> · Android 17 · 内核 <code>6.18.32-elish-6.18-exp</code></sub>
     </td>
-    <td align="center" width="48%">
-      <img src="docs/images/boot-splash-hyperos.png" alt="early-init 双路 C-PHY DSI 横屏澎湃开机画面" width="100%" />
+    <td align="center" width="54%">
+      <img src="docs/images/desktop-home-hyperos4.png" alt="澎湃 OS 4 横屏桌面与组件渲染" width="100%" />
       <br />
-      <sub><b>early-init 双通道 C-PHY DSI 横屏引导画面</b><br />关闭 <code>simpledrm</code> 抢占，约 3.8s 点亮原生横屏启动帧与动态加载点</sub>
-      <br /><br />
-      <img src="docs/images/lockscreen-charging-6.18.32.png" alt="锁屏时钟与双串电芯充电状态上报" width="68%" />
+      <sub><b>澎湃 OS 4 横屏桌面（120Hz Turnip Vulkan + ANGLE）</b><br />桌面小部件、充电状态图标与满帧动画正常渲染</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="54%">
+      <img src="docs/images/control-center-blur.png" alt="控制中心实时 Kawase 毛玻璃与高光描边" width="100%" />
       <br />
-      <sub><b>锁屏时钟与 <code>bq27z561</code> 充电状态</b><br />双串电芯状态栏绿色闪电图标与锁屏充电百分比正常上报</sub>
+      <sub><b>控制中心实时 Kawase 毛玻璃</b><br /><code>SkiaVk</code> 实时背景模糊与立体高光边，下拉零纹理竞争</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/lockscreen-charging-6.18.32.png" alt="锁屏原彩壁纸与双串电芯充电状态" width="100%" />
+      <br />
+      <sub><b>锁屏原彩壁纸与充电状态上报</b><br />锁屏壁纸清晰显示，双串电芯 <code>bq27z561</code> 充电百分比与闪电图标正常同步</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/xiaomi-cloud-services.png" alt="小米云服务配额与同步状态" width="100%" />
+      <br />
+      <sub><b>小米云服务与凭据服务</b><br />纯软 <code>KeyMint / Gatekeeper / IMTService</code> 下云空间正常读取，无查找设备报错</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="docs/images/boot-splash-hyperos.png" alt="early-init 双路 C-PHY DSI 横屏澎湃开机画面" width="68%" />
+      <br />
+      <sub><b>early-init 双通道 C-PHY DSI 横屏引导画面</b><br />关闭 <code>simpledrm</code> 抢占，冷启动约 3.8s 点亮原生横屏启动帧与动态加载点</sub>
     </td>
   </tr>
 </table>
@@ -148,7 +176,8 @@ ANDROID_SERIAL="<你的平板序列号>" ./scripts/restore-stock.sh --early-adb
 
 ```text
 .
-├── README.md                              # 项目说明、实机截图、构建刷写指南与参考源
+├── README.md                              # 项目说明（默认简体中文）
+├── README.en.md                           # 英文项目说明（English Documentation）
 ├── LICENSE                                # GNU GPL v2.0 许可证全文
 ├── NOTICE                                 # 多组件 SPDX 开源许可与固件边界声明
 ├── assets/
@@ -160,7 +189,7 @@ ANDROID_SERIAL="<你的平板序列号>" ./scripts/restore-stock.sh --early-adb
 ├── docs/
 │   ├── GOAL.md                            # 阶段目标与真机冷启动验收记录
 │   ├── REFERENCES.md                      # 上游开源参考源、技术借鉴点与许可证核对清单
-│   └── images/                            # 脱敏后的系统信息、横屏引导与锁屏实机截图
+│   └── images/                            # 脱敏后的系统参数、桌面、控制中心、锁屏与云服务截图
 ├── patches/
 │   ├── 0001-elish-6.18.32-boot-safety-usb-pon-bq27xxx.patch
 │   ├── 0002-mesa-turnip-elish618-gralloc-linear.patch
