@@ -1,0 +1,352 @@
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -97,14 +97,36 @@
+ 		snd_soc_dai_set_fmt(cpu_dai, fmt);
+ 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+ 		break;
+-	case TERTIARY_MI2S_RX:
++	case TERTIARY_MI2S_RX: {
++		int i;
++
+ 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
+ 		snd_soc_dai_set_sysclk(cpu_dai,
+ 			Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT,
+ 			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+ 		snd_soc_dai_set_fmt(cpu_dai, fmt);
+-		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+-		break;
++		for_each_rtd_codec_dais(rtd, i, codec_dai) {
++			unsigned int rx_slot = 0;
++
++			snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
++			snd_soc_component_set_sysclk(codec_dai->component,
++				0, 0, MI2S_BCLK_RATE, SND_SOC_CLOCK_IN);
++			if (codec_dai->component->name_prefix &&
++			    codec_dai->component->name_prefix[1] == 'L')
++				rx_slot = 1;
++			snd_soc_dai_set_channel_map(codec_dai, 0, NULL, 1, &rx_slot);
++		}
++		break;
++	}
++	case VA_CODEC_DMA_TX_0: {
++		u32 tx_ch[8] = {}, rx_ch[8] = {};
++		u32 tx_cnt = 0, rx_cnt = 0;
++
++		if (snd_soc_dai_get_channel_map(codec_dai, &tx_cnt, tx_ch,
++						&rx_cnt, rx_ch) == 0 && tx_cnt)
++			snd_soc_dai_set_channel_map(cpu_dai, tx_cnt, tx_ch, 0, NULL);
++		break;
++	}
+ 	default:
+ 		break;
+ 	}
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
+@@ -4,8 +4,10 @@
+  */
+ 
+ #include <dt-bindings/arm/qcom,ids.h>
++#include <dt-bindings/leds/common.h>
+ #include <dt-bindings/phy/phy.h>
+ #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
++#include <dt-bindings/sound/qcom,q6asm.h>
+ #include <dt-bindings/usb/pd.h>
+ #include "sm8250.dtsi"
+ #include "pm8150.dtsi"
+@@ -97,6 +99,15 @@
+ 			linux,code = <KEY_VOLUMEUP>;
+ 			debounce-interval = <15>;
+ 			linux,can-disable;
++			wakeup-source;
++		};
++
++		key-hall {
++			label = "Hall Sensor";
++			gpios = <&tlmm 110 GPIO_ACTIVE_LOW>;
++			linux,input-type = <EV_SW>;
++			linux,code = <SW_LID>;
++			debounce-interval = <15>;
+ 			wakeup-source;
+ 		};
+ 	};
+@@ -572,6 +583,160 @@
+ 	};
+ };
+ 
++&i2c1 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	spk_brh: speaker-amp@40 {
++		compatible = "cirrus,cs35l41";
++		reg = <0x40>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <7 IRQ_TYPE_LEVEL_LOW>;
++		reset-gpios = <&tlmm 6 GPIO_ACTIVE_HIGH>;
++		VA-supply = <&vreg_s4a_1p8>;
++		VP-supply = <&vph_pwr>;
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++		cirrus,gpio2-output-enable;
++		sound-name-prefix = "BRH";
++		#sound-dai-cells = <1>;
++	};
++
++	spk_blh: speaker-amp@41 {
++		compatible = "cirrus,cs35l41";
++		reg = <0x41>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <67 IRQ_TYPE_LEVEL_LOW>;
++		reset-gpios = <&tlmm 62 GPIO_ACTIVE_HIGH>;
++		VA-supply = <&vreg_s4a_1p8>;
++		VP-supply = <&vph_pwr>;
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++		cirrus,gpio2-output-enable;
++		sound-name-prefix = "BLH";
++		#sound-dai-cells = <1>;
++	};
++
++	spk_brl: speaker-amp@42 {
++		compatible = "cirrus,cs35l41";
++		reg = <0x42>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <100 IRQ_TYPE_LEVEL_LOW>;
++		reset-gpios = <&tlmm 69 GPIO_ACTIVE_HIGH>;
++		VA-supply = <&vreg_s4a_1p8>;
++		VP-supply = <&vph_pwr>;
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++		cirrus,gpio2-output-enable;
++		sound-name-prefix = "BRL";
++		#sound-dai-cells = <1>;
++	};
++
++	spk_bll: speaker-amp@43 {
++		compatible = "cirrus,cs35l41";
++		reg = <0x43>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <126 IRQ_TYPE_LEVEL_LOW>;
++		reset-gpios = <&tlmm 49 GPIO_ACTIVE_HIGH>;
++		VA-supply = <&vreg_s4a_1p8>;
++		VP-supply = <&vph_pwr>;
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++		cirrus,gpio2-output-enable;
++		sound-name-prefix = "BLL";
++		#sound-dai-cells = <1>;
++	};
++};
++
++&i2c3 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	spk_trh: speaker-amp@40 {
++		compatible = "cirrus,cs35l41";
++		reg = <0x40>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <27 IRQ_TYPE_LEVEL_LOW>;
++		reset-gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>;
++		VA-supply = <&vreg_s4a_1p8>;
++		VP-supply = <&vph_pwr>;
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++		cirrus,gpio2-output-enable;
++		sound-name-prefix = "TRH";
++		#sound-dai-cells = <1>;
++	};
++
++	spk_tlh: speaker-amp@41 {
++		compatible = "cirrus,cs35l41";
++		reg = <0x41>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <92 IRQ_TYPE_LEVEL_LOW>;
++		reset-gpios = <&tlmm 78 GPIO_ACTIVE_HIGH>;
++		VA-supply = <&vreg_s4a_1p8>;
++		VP-supply = <&vph_pwr>;
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++		cirrus,gpio2-output-enable;
++		sound-name-prefix = "TLH";
++		#sound-dai-cells = <1>;
++	};
++
++	spk_tll: speaker-amp@42 {
++		compatible = "cirrus,cs35l41";
++		reg = <0x42>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <112 IRQ_TYPE_LEVEL_LOW>;
++		reset-gpios = <&tlmm 30 GPIO_ACTIVE_HIGH>;
++		VA-supply = <&vreg_s4a_1p8>;
++		VP-supply = <&vph_pwr>;
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++		cirrus,gpio2-output-enable;
++		sound-name-prefix = "TLL";
++		#sound-dai-cells = <1>;
++	};
++
++	spk_trl: speaker-amp@43 {
++		compatible = "cirrus,cs35l41";
++		reg = <0x43>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <129 IRQ_TYPE_LEVEL_LOW>;
++		reset-gpios = <&tlmm 144 GPIO_ACTIVE_HIGH>;
++		VA-supply = <&vreg_s4a_1p8>;
++		VP-supply = <&vph_pwr>;
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++		cirrus,gpio2-output-enable;
++		sound-name-prefix = "TRL";
++		#sound-dai-cells = <1>;
++	};
++};
++
+ &i2c11 {
+ 	clock-frequency = <400000>;
+ 	status = "okay";
+@@ -618,6 +783,12 @@
+ };
+ 
+ &cci0_i2c0 {
++	rear_cam_vcm: camera-lens@c {
++		compatible = "dongwoon,dw9714";
++		reg = <0x0c>;
++		vcc-supply = <&vreg_l4p_2p8>;
++	};
++
+ 	camera@10 {
+ 		compatible = "ovti,ov13b10";
+ 		reg = <0x10>;
+@@ -634,6 +805,7 @@
+ 		dovdd-supply = <&vreg_l1c_1p8>;
+ 		avdd-supply = <&vreg_l7p_2p8>;
+ 		dvdd-supply = <&vreg_l2p_1p2>;
++		lens-focus = <&rear_cam_vcm>;
+ 
+ 		orientation = <1>;
+ 		rotation = <90>;
+@@ -884,6 +1056,19 @@
+ 	};
+ };
+ 
++&pm8150l_flash {
++	status = "okay";
++
++	led-0 {
++		function = LED_FUNCTION_FLASH;
++		color = <LED_COLOR_ID_WHITE>;
++		led-sources = <1 2>;
++		led-max-microamp = <300000>;
++		flash-max-microamp = <1000000>;
++		flash-max-timeout-us = <1280000>;
++	};
++};
++
+ &pm8150b_typec {
+ 	vdd-pdphy-supply = <&vreg_l2a_3p1>;
+ 	status = "okay";
+@@ -1118,3 +1303,78 @@
+ 	firmware-name = "qcom/sm8250/xiaomi/elish/venus.mbn";
+ 	status = "okay";
+ };
++
++&tert_mi2s_active {
++	sck-pins {
++		output-high;
++	};
++
++	data0-pins {
++		/delete-property/ output-high;
++	};
++
++	ws-pins {
++		bias-disable;
++	};
++
++	data1-pins {
++		pins = "gpio137";
++		function = "mi2s2_data1";
++		drive-strength = <8>;
++		bias-disable;
++	};
++};
++
++&q6afedai {
++	dai@14 {
++		reg = <TERTIARY_MI2S_RX>;
++		qcom,sd-lines = <1>;
++	};
++};
++
++&q6asmdai {
++	dai@0 {
++		reg = <0>;
++	};
++
++	dai@1 {
++		reg = <1>;
++	};
++};
++
++&sound {
++	compatible = "qcom,sm8250-sndcard";
++	model = "Xiaomi-Pad-5-Pro";
++	pinctrl-names = "default";
++	pinctrl-0 = <&tert_mi2s_active>;
++
++	mm1-dai-link {
++		link-name = "MultiMedia1";
++		cpu {
++			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
++		};
++	};
++
++	mm2-dai-link {
++		link-name = "MultiMedia2";
++		cpu {
++			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
++		};
++	};
++
++	spk-dai-link {
++		link-name = "Tertiary MI2S Playback";
++		cpu {
++			sound-dai = <&q6afedai TERTIARY_MI2S_RX>;
++		};
++		platform {
++			sound-dai = <&q6routing>;
++		};
++		codec {
++			sound-dai = <&spk_trh 0>, <&spk_tlh 0>,
++				    <&spk_trl 0>, <&spk_tll 0>,
++				    <&spk_brh 0>, <&spk_blh 0>,
++				    <&spk_brl 0>, <&spk_bll 0>;
++		};
++	};
++};

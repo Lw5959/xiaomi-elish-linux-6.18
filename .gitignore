@@ -1,0 +1,15 @@
+# 设备分区备份与原机提取的专有固件镜像，默认不纳入版本库
+backups/
+firmware/
+
+# 本地构建中间目录、交叉系统库与产物镜像
+build/
+dist/
+*.img
+*.tar.xz
+*.tar.gz
+
+# Python 与操作系统临时缓存
+__pycache__/
+*.py[cod]
+.DS_Store

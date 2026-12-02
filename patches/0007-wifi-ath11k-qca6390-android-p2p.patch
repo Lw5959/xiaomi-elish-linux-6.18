@@ -1,0 +1,71 @@
+--- a/drivers/net/wireless/ath/ath11k/core.c	2026-12-01 07:12:34.099473006 +0000
++++ b/drivers/net/wireless/ath/ath11k/core.c	2026-12-01 07:12:34.106473006 +0000
+@@ -250,9 +250,9 @@
+ 			.fragment_160mhz = false,
+ 		},
+ 
++		/* Android wpa_supplicant + p2p_no_group_iface=1 使用独立 p2p0 netdev，不启用无 netdev 的 P2P_DEVICE */
+ 		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
+ 					BIT(NL80211_IFTYPE_AP) |
+-					BIT(NL80211_IFTYPE_P2P_DEVICE) |
+ 					BIT(NL80211_IFTYPE_P2P_CLIENT) |
+ 					BIT(NL80211_IFTYPE_P2P_GO),
+ 		.supports_monitor = false,
+--- a/drivers/net/wireless/ath/ath11k/mac.c	2026-12-01 07:12:34.100473006 +0000
++++ b/drivers/net/wireless/ath/ath11k/mac.c	2026-12-01 07:12:34.107473006 +0000
+@@ -10109,9 +10109,12 @@
+ 	struct ieee80211_iface_combination *combinations;
+ 	struct ieee80211_iface_limit *limits;
+ 	int n_limits, n_combos;
+-	bool p2p;
++	bool p2p, p2p_dev;
+ 
+-	p2p = ab->hw_params.interface_modes & BIT(NL80211_IFTYPE_P2P_DEVICE);
++	p2p_dev = ab->hw_params.interface_modes & BIT(NL80211_IFTYPE_P2P_DEVICE);
++	p2p = p2p_dev ||
++	      (ab->hw_params.interface_modes &
++	       (BIT(NL80211_IFTYPE_P2P_CLIENT) | BIT(NL80211_IFTYPE_P2P_GO)));
+ 
+ 	if (ab->hw_params.support_dual_stations)
+ 		n_combos = 2;
+@@ -10122,7 +10125,7 @@
+ 	if (!combinations)
+ 		return -ENOMEM;
+ 
+-	if (p2p)
++	if (p2p_dev)
+ 		n_limits = 3;
+ 	else
+ 		n_limits = 2;
+@@ -10159,7 +10162,7 @@
+ 
+ 		combinations[1].limits = limits;
+ 		combinations[1].n_limits = n_limits;
+-		combinations[1].beacon_int_infra_match = true;
++		combinations[1].beacon_int_infra_match = false;
+ 		combinations[1].beacon_int_min_gcd = 100;
+ 		combinations[1].max_interfaces = ab->hw_params.num_vdevs;
+ 		combinations[1].num_different_channels = 2;
+@@ -10168,8 +10171,10 @@
+ 	if (p2p) {
+ 		limits[1].types |= BIT(NL80211_IFTYPE_P2P_CLIENT) |
+ 			BIT(NL80211_IFTYPE_P2P_GO);
+-		limits[2].max = 1;
+-		limits[2].types |= BIT(NL80211_IFTYPE_P2P_DEVICE);
++		if (p2p_dev) {
++			limits[2].max = 1;
++			limits[2].types |= BIT(NL80211_IFTYPE_P2P_DEVICE);
++		}
+ 	}
+ 
+ 	ar->hw->wiphy->iface_combinations = combinations;
+@@ -10541,6 +10546,9 @@
+ 				ether_addr_copy(ar->mac_addr, mac_addr);
+ 			ar->mac_addr[4] += i;
+ 		}
++		/* OTP 未烧录 MAC 时生成合法本地单播基地址，避免 wiphy->addresses 全零导致动态接口无法 UP */
++		if (is_zero_ether_addr(ar->mac_addr))
++			eth_random_addr(ar->mac_addr);
+ 
+ 		idr_init(&ar->txmgmt_idr);
+ 		spin_lock_init(&ar->txmgmt_idr_lock);

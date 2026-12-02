@@ -1,0 +1,367 @@
+--- a/drivers/media/i2c/ov13b10.c
++++ b/drivers/media/i2c/ov13b10.c
+@@ -7,7 +7,9 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
++#include <linux/mod_devicetable.h>
+ #include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-fwnode.h>
+@@ -709,6 +711,8 @@
+ 
+ 	struct clk *img_clk;
+ 	struct regulator *avdd;
++	struct regulator *dovdd;
++	struct regulator *dvdd;
+ 	struct gpio_desc *reset;
+ 
+ 	/* V4L2 Controls */
+@@ -1195,8 +1199,12 @@
+ 
+ 	gpiod_set_value_cansleep(ov13b10->reset, 1);
+ 
++	if (ov13b10->dvdd)
++		regulator_disable(ov13b10->dvdd);
+ 	if (ov13b10->avdd)
+ 		regulator_disable(ov13b10->avdd);
++	if (ov13b10->dovdd)
++		regulator_disable(ov13b10->dovdd);
+ 
+ 	clk_disable_unprepare(ov13b10->img_clk);
+ 
+@@ -1215,10 +1223,37 @@
+ 		return ret;
+ 	}
+ 
++	gpiod_set_value_cansleep(ov13b10->reset, 1);
++	usleep_range(1000, 2000);
++
++	if (ov13b10->dovdd) {
++		ret = regulator_enable(ov13b10->dovdd);
++		if (ret < 0) {
++			dev_err(dev, "failed to enable dovdd: %d\n", ret);
++			clk_disable_unprepare(ov13b10->img_clk);
++			return ret;
++		}
++	}
++
+ 	if (ov13b10->avdd) {
+ 		ret = regulator_enable(ov13b10->avdd);
+ 		if (ret < 0) {
+-			dev_err(dev, "failed to enable avdd: %d", ret);
++			dev_err(dev, "failed to enable avdd: %d\n", ret);
++			if (ov13b10->dovdd)
++				regulator_disable(ov13b10->dovdd);
++			clk_disable_unprepare(ov13b10->img_clk);
++			return ret;
++		}
++	}
++
++	if (ov13b10->dvdd) {
++		ret = regulator_enable(ov13b10->dvdd);
++		if (ret < 0) {
++			dev_err(dev, "failed to enable dvdd: %d\n", ret);
++			if (ov13b10->avdd)
++				regulator_disable(ov13b10->avdd);
++			if (ov13b10->dovdd)
++				regulator_disable(ov13b10->dovdd);
+ 			clk_disable_unprepare(ov13b10->img_clk);
+ 			return ret;
+ 		}
+@@ -1500,6 +1535,24 @@
+ 					     "failed to get avdd regulator\n");
+ 	}
+ 
++	ov13b->dovdd = devm_regulator_get_optional(ov13b->dev, "dovdd");
++	if (IS_ERR(ov13b->dovdd)) {
++		ret = PTR_ERR(ov13b->dovdd);
++		ov13b->dovdd = NULL;
++		if (ret != -ENODEV)
++			return dev_err_probe(ov13b->dev, ret,
++					     "failed to get dovdd regulator\n");
++	}
++
++	ov13b->dvdd = devm_regulator_get_optional(ov13b->dev, "dvdd");
++	if (IS_ERR(ov13b->dvdd)) {
++		ret = PTR_ERR(ov13b->dvdd);
++		ov13b->dvdd = NULL;
++		if (ret != -ENODEV)
++			return dev_err_probe(ov13b->dev, ret,
++					     "failed to get dvdd regulator\n");
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1699,11 +1752,18 @@
+ MODULE_DEVICE_TABLE(acpi, ov13b10_acpi_ids);
+ #endif
+ 
++static const struct of_device_id ov13b10_of_match[] = {
++	{ .compatible = "ovti,ov13b10" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, ov13b10_of_match);
++
+ static struct i2c_driver ov13b10_i2c_driver = {
+ 	.driver = {
+ 		.name = "ov13b10",
+ 		.pm = pm_ptr(&ov13b10_pm_ops),
+ 		.acpi_match_table = ACPI_PTR(ov13b10_acpi_ids),
++		.of_match_table = ov13b10_of_match,
+ 	},
+ 	.probe = ov13b10_probe,
+ 	.remove = ov13b10_remove,
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
+@@ -404,7 +404,7 @@
+ 		vreg_s8c_1p35: smps8 {
+ 			regulator-name = "vreg_s8c_1p35";
+ 			regulator-min-microvolt = <1350000>;
+-			regulator-max-microvolt = <1400000>;
++			regulator-max-microvolt = <1432000>;
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 		};
+ 
+@@ -589,6 +589,101 @@
+ 	};
+ };
+ 
++&camss {
++	vdda-phy-supply = <&vreg_l5a_0p88>;
++	vdda-pll-supply = <&vreg_l9a_1p2>;
++	status = "okay";
++
++	ports {
++		port@1 {
++			csiphy1_ep: endpoint {
++				clock-lanes = <7>;
++				data-lanes = <0 1 2 3>;
++				remote-endpoint = <&ov13b10_ep>;
++			};
++		};
++
++		port@4 {
++			csiphy4_ep: endpoint {
++				clock-lanes = <7>;
++				data-lanes = <0 1>;
++				remote-endpoint = <&ov8856_ep>;
++			};
++		};
++	};
++};
++
++&cci0 {
++	status = "okay";
++};
++
++&cci0_i2c0 {
++	camera@10 {
++		compatible = "ovti,ov13b10";
++		reg = <0x10>;
++
++		reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam_rear_default>;
++
++		clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clock-rates = <19200000>;
++		power-domains = <&camcc TITAN_TOP_GDSC>;
++
++		dovdd-supply = <&vreg_l1c_1p8>;
++		avdd-supply = <&vreg_l7p_2p8>;
++		dvdd-supply = <&vreg_l2p_1p2>;
++
++		orientation = <1>;
++		rotation = <90>;
++
++		port {
++			ov13b10_ep: endpoint {
++				link-frequencies = /bits/ 64 <560000000>;
++				data-lanes = <1 2 3 4>;
++				remote-endpoint = <&csiphy1_ep>;
++			};
++		};
++	};
++};
++
++&cci1 {
++	status = "okay";
++};
++
++&cci1_i2c1 {
++	camera@10 {
++		compatible = "ovti,ov8856";
++		reg = <0x10>;
++
++		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam_front_default>;
++
++		clocks = <&camcc CAM_CC_MCLK3_CLK>;
++		clock-names = "xvclk";
++		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
++		assigned-clock-rates = <19200000>;
++		power-domains = <&camcc TITAN_TOP_GDSC>;
++
++		dovdd-supply = <&vreg_l1c_1p8>;
++		avdd-supply = <&vreg_l5p_2p8>;
++		dvdd-supply = <&vreg_l1p_1p2>;
++
++		orientation = <0>;
++		rotation = <270>;
++
++		port {
++			ov8856_ep: endpoint {
++				link-frequencies = /bits/ 64 <720000000 360000000>;
++				data-lanes = <1 2>;
++				remote-endpoint = <&csiphy4_ep>;
++			};
++		};
++	};
++};
++
+ &i2c13 {
+ 	clock-frequency = <400000>;
+ 	status = "okay";
+@@ -600,6 +695,81 @@
+ 	};
+ };
+ 
++&i2c15 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	pm8008: pmic@8 {
++		compatible = "qcom,pm8008";
++		reg = <0x8>;
++
++		interrupts-extended = <&tlmm 84 IRQ_TYPE_EDGE_RISING>;
++		reset-gpios = <&tlmm 76 GPIO_ACTIVE_LOW>;
++
++		vdd-l1-l2-supply = <&vreg_s8c_1p35>;
++		vdd-l3-l4-supply = <&vreg_bob>;
++		vdd-l5-supply = <&vreg_bob>;
++		vdd-l6-supply = <&vreg_bob>;
++		vdd-l7-supply = <&vreg_bob>;
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&pm8008_default>;
++
++		gpio-controller;
++		#gpio-cells = <2>;
++		gpio-ranges = <&pm8008 0 0 2>;
++
++		interrupt-controller;
++		#interrupt-cells = <2>;
++
++		#thermal-sensor-cells = <0>;
++
++		regulators {
++			vreg_l1p_1p2: ldo1 {
++				regulator-name = "vreg_l1p_1p2";
++				regulator-min-microvolt = <1200000>;
++				regulator-max-microvolt = <1200000>;
++			};
++
++			vreg_l2p_1p2: ldo2 {
++				regulator-name = "vreg_l2p_1p2";
++				regulator-min-microvolt = <1200000>;
++				regulator-max-microvolt = <1200000>;
++			};
++
++			vreg_l3p_2p8: ldo3 {
++				regulator-name = "vreg_l3p_2p8";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++
++			vreg_l4p_2p8: ldo4 {
++				regulator-name = "vreg_l4p_2p8";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++
++			vreg_l5p_2p8: ldo5 {
++				regulator-name = "vreg_l5p_2p8";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++
++			vreg_l6p_1p8: ldo6 {
++				regulator-name = "vreg_l6p_1p8";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++			};
++
++			vreg_l7p_2p8: ldo7 {
++				regulator-name = "vreg_l7p_2p8";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2900000>;
++			};
++		};
++	};
++};
++
+ &mdss {
+ 	status = "okay";
+ };
+@@ -822,6 +992,54 @@
+ &tlmm {
+ 	gpio-reserved-ranges = <40 4>;
+ 
++	cam_front_default: cam-front-default-state {
++		mclk-pins {
++			pins = "gpio97";
++			function = "cam_mclk";
++			drive-strength = <2>;
++			bias-disable;
++		};
++
++		reset-n-pins {
++			pins = "gpio109";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++	};
++
++	cam_rear_default: cam-rear-default-state {
++		mclk-pins {
++			pins = "gpio94";
++			function = "cam_mclk";
++			drive-strength = <2>;
++			bias-disable;
++		};
++
++		reset-n-pins {
++			pins = "gpio93";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++	};
++
++	pm8008_default: pm8008-default-state {
++		int-pins {
++			pins = "gpio84";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++
++		reset-n-pins {
++			pins = "gpio76";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-pull-up;
++		};
++	};
++
+ 	bt_en_state: bt-default-state {
+ 		pins = "gpio21";
+ 		function = "gpio";

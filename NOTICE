@@ -1,0 +1,36 @@
+SPDX-License-Identifier: GPL-2.0-only AND GPL-3.0-or-later AND Apache-2.0 AND MIT
+
+Xiaomi Pad 5 Pro (elish) Mainline Linux 6.18.32 & HyperOS 4 Adaptation
+Copyright (c) 2026 Lw and upstream contributors
+
+Component Licensing Summary
+===========================
+
+1. Kernel patches (`patches/0001-*.patch`, `patches/0003-*.patch` .. `patches/0007-*.patch`)
+   and out-of-tree Android ashmem compatibility module (`src/ashmem_elish/`):
+   Licensed under the GNU General Public License v2.0 only (`GPL-2.0-only`),
+   matching the upstream Linux kernel license.
+
+2. Mesa 3D Freedreno / Turnip Vulkan patch (`patches/0002-mesa-turnip-elish618-gralloc-linear.patch`)
+   and DRM/KMS userspace headers (`src/include/`):
+   Licensed under the MIT License (`MIT`).
+
+3. Bundled HexagonRPC daemon & FastRPC library (`src/hexagonrpc/`):
+   Copyright (c) The Sensor Shell Contributors.
+   Licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`).
+   See `src/hexagonrpc/COPYING` for the full license text.
+
+4. Generated Android NDK AIDL headers and stubs (`src/aidl/`):
+   Derived from the Android Open Source Project (AOSP) hardware interface definitions.
+   Licensed under the Apache License, Version 2.0 (`Apache-2.0`).
+
+5. Original userspace HAL bridges, shims, build tools, and packaging scripts
+   (`src/elish618_*`, `scripts/*`, `config/*`, `deploy/*`, `docs/*`):
+   Licensed under the GNU General Public License v2.0 (`GPL-2.0-only`).
+
+Note on Device Firmware & Partition Backups
+-------------------------------------------
+This repository does NOT redistribute proprietary Qualcomm, QCA, or Novatek
+firmware binaries, nor stock Xiaomi partition images. Users must extract those
+files directly from their own Xiaomi Pad 5 Pro (`elish`) device using
+`./scripts/extract-device-deps.sh` for local compilation and boot image packing.

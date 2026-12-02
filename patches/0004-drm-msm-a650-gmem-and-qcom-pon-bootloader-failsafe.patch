@@ -1,0 +1,258 @@
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+@@ -368,8 +368,8 @@
+ 		*value = adreno_gpu->info->gmem;
+ 		return 0;
+ 	case MSM_PARAM_GMEM_BASE:
+-		if (adreno_is_a650_family(adreno_gpu) ||
+-		    adreno_is_a740_family(adreno_gpu))
++		/* Restore 0x100000 GMEM base on A650 for Mesa 25.0 Turnip compatibility */
++		if (adreno_is_a740_family(adreno_gpu))
+ 			*value = 0;
+ 		else
+ 			*value = 0x100000;
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -1262,8 +1262,8 @@
+ 		gpu_write64(gpu, REG_A6XX_UCHE_WRITE_THRU_BASE, adreno_gpu->uche_trap_base);
+ 	}
+ 
+-	if (!(adreno_is_a650_family(adreno_gpu) ||
+-	      adreno_is_a702(adreno_gpu) ||
++	/* Program UCHE_GMEM_RANGE_MIN/MAX on A650 so Mesa 25.0 tile writes stay in GMEM */
++	if (!(adreno_is_a702(adreno_gpu) ||
+ 	      adreno_is_a730(adreno_gpu))) {
+ 		gmem_range_min = adreno_is_a740_family(adreno_gpu) ? SZ_16M : SZ_1M;
+ 
+--- a/drivers/power/supply/bq27xxx_battery.c
++++ b/drivers/power/supply/bq27xxx_battery.c
+@@ -1138,7 +1138,8 @@
+ 	.set = poll_interval_param_set,
+ };
+ 
+-static unsigned int poll_interval = 360;
++static atomic_t bq27xxx_ext_online = ATOMIC_INIT(0);
++static unsigned int poll_interval = 10;
+ module_param_cb(poll_interval, &param_ops_poll_interval, &poll_interval, 0644);
+ MODULE_PARM_DESC(poll_interval,
+ 		 "battery poll interval in seconds - 0 disables polling");
+@@ -1901,6 +1902,10 @@
+ 	if (val_status) {
+ 		if (bq27xxx_battery_is_full(di, flags))
+ 			val_status->intval = POWER_SUPPLY_STATUS_FULL;
++		else if (atomic_read(&bq27xxx_ext_online) > 0)
++			val_status->intval = (di->cache.capacity >= 100 && curr == 0)
++					     ? POWER_SUPPLY_STATUS_FULL
++					     : POWER_SUPPLY_STATUS_CHARGING;
+ 		else if (curr > 0)
+ 			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
+ 		else if (curr < 0)
+@@ -1962,6 +1967,7 @@
+ 			container_of(work, struct bq27xxx_device_info,
+ 				     work.work);
+ 
++	atomic_set(&bq27xxx_ext_online, power_supply_is_system_supplied() > 0 ? 1 : 0);
+ 	bq27xxx_battery_update(di);
+ }
+ 
+@@ -2267,6 +2273,9 @@
+ 	list_add(&di->list, &bq27xxx_battery_devices);
+ 	mutex_unlock(&bq27xxx_list_lock);
+ 
++	if (poll_interval > 0)
++		mod_delayed_work(system_percpu_wq, &di->work, 2 * HZ);
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(bq27xxx_battery_setup);
+--- a/drivers/power/reset/qcom-pon.c
++++ b/drivers/power/reset/qcom-pon.c
+@@ -3,6 +3,7 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/errno.h>
++#include <linux/io.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -19,12 +20,19 @@
+ 
+ #define NO_REASON_SHIFT			0
+ 
++/* SM8250 (elish V816) OCIMEM restart_reason physical address & bootloader cookie */
++#define SM8250_IMEM_RESTART_REASON_PHYS	0x146bf65cULL
++#define QCOM_RESTART_REASON_BOOTLOADER	0x77665500U
++
+ struct qcom_pon {
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	u32 baseaddr;
+ 	struct reboot_mode_driver reboot_mode;
++	struct notifier_block clear_nb;
+ 	long reason_shift;
++	u32 bootloader_magic;
++	void __iomem *imem_restart_reason;
+ };
+ 
+ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
+@@ -34,6 +42,12 @@
+ 			(reboot, struct qcom_pon, reboot_mode);
+ 	int ret;
+ 
++	if (pon->imem_restart_reason) {
++		u32 cookie = (pon->bootloader_magic && magic == pon->bootloader_magic)
++			     ? QCOM_RESTART_REASON_BOOTLOADER : 0;
++		writel(cookie, pon->imem_restart_reason);
++	}
++
+ 	ret = regmap_update_bits(pon->regmap,
+ 				 pon->baseaddr + PON_SOFT_RB_SPARE,
+ 				 GENMASK(7, pon->reason_shift),
+@@ -44,6 +58,18 @@
+ 	return ret;
+ }
+ 
++static int qcom_pon_clear_reboot_notify(struct notifier_block *nb,
++					unsigned long action, void *data)
++{
++	struct qcom_pon *pon = container_of(nb, struct qcom_pon, clear_nb);
++
++	(void)action;
++	(void)data;
++	/* Clear pre-armed crash failsafe before reboot_mode_notify (priority 0) runs */
++	qcom_pon_reboot_mode_write(&pon->reboot_mode, 0);
++	return NOTIFY_DONE;
++}
++
+ static int qcom_pon_probe(struct platform_device *pdev)
+ {
+ 	struct qcom_pon *pon;
+@@ -78,6 +104,23 @@
+ 			dev_err(&pdev->dev, "can't register reboot mode\n");
+ 			return error;
+ 		}
++		if (!of_property_read_u32(pdev->dev.of_node, "mode-bootloader",
++					  &pon->bootloader_magic) &&
++		    pon->bootloader_magic) {
++			if (of_machine_is_compatible("qcom,sm8250"))
++				pon->imem_restart_reason = ioremap(
++					SM8250_IMEM_RESTART_REASON_PHYS, 4);
++			pon->clear_nb.notifier_call = qcom_pon_clear_reboot_notify;
++			pon->clear_nb.priority = 128;
++			devm_register_reboot_notifier(&pdev->dev, &pon->clear_nb);
++			/* Pre-arm PMIC PON_SOFT_RB_SPARE as crash failsafe; graceful
++			 * reboot clears it via clear_nb before reboot_mode_notify runs.
++			 */
++			regmap_update_bits(pon->regmap,
++					   pon->baseaddr + PON_SOFT_RB_SPARE,
++					   GENMASK(7, pon->reason_shift),
++					   pon->bootloader_magic << pon->reason_shift);
++		}
+ 	}
+ 
+ 	platform_set_drvdata(pdev, pon);
+--- a/drivers/usb/gadget/configfs.c
++++ b/drivers/usb/gadget/configfs.c
+@@ -2093,17 +2093,101 @@
+ 
++/*
++ * Android 17 UsbService/UsbDeviceManager 兼容接口：
++ * 主线内核仅提供 ConfigFS，缺少树外 /sys/class/android_usb/android0 会导致
++ * UsbService 跳过初始化 mDeviceManager 并在打开开发者选项或 USB 设置时抛出异常。
++ * 此处提供最小状态与功能属性，满足框架状态查询且不干扰 ConfigFS 绑定。
++ */
++static struct class *android_usb_class;
++static struct device *android_usb_dev;
++
++static ssize_t state_show(struct device *dev, struct device_attribute *attr,
++			  char *buf)
++{
++	(void)dev;
++	(void)attr;
++	return sysfs_emit(buf, "CONFIGURED\n");
++}
++static DEVICE_ATTR_RO(state);
++
++static ssize_t functions_show(struct device *dev, struct device_attribute *attr,
++			      char *buf)
++{
++	(void)dev;
++	(void)attr;
++	return sysfs_emit(buf, "adb\n");
++}
++
++static ssize_t functions_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	(void)dev;
++	(void)attr;
++	(void)buf;
++	return count;
++}
++static DEVICE_ATTR_RW(functions);
++
++static ssize_t enable_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	(void)dev;
++	(void)attr;
++	return sysfs_emit(buf, "1\n");
++}
++
++static ssize_t enable_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	(void)dev;
++	(void)attr;
++	(void)buf;
++	return count;
++}
++static DEVICE_ATTR_RW(enable);
++
++static struct attribute *android_usb_attrs[] = {
++	&dev_attr_state.attr,
++	&dev_attr_functions.attr,
++	&dev_attr_enable.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(android_usb);
++
+ static int __init gadget_cfs_init(void)
+ {
+ 	int ret;
+ 
+ 	config_group_init(&gadget_subsys.su_group);
+ 
+ 	ret = configfs_register_subsystem(&gadget_subsys);
+-	return ret;
++	if (ret)
++		return ret;
++
++	android_usb_class = class_create("android_usb");
++	if (!IS_ERR(android_usb_class)) {
++		android_usb_dev = device_create_with_groups(
++			android_usb_class, NULL, MKDEV(0, 0), NULL,
++			android_usb_groups, "android0");
++		if (IS_ERR(android_usb_dev))
++			android_usb_dev = NULL;
++	} else {
++		android_usb_class = NULL;
++	}
++	return 0;
+ }
+ module_init(gadget_cfs_init);
+ 
+ static void __exit gadget_cfs_exit(void)
+ {
++	if (android_usb_dev) {
++		device_unregister(android_usb_dev);
++		android_usb_dev = NULL;
++	}
++	if (android_usb_class) {
++		class_destroy(android_usb_class);
++		android_usb_class = NULL;
++	}
+ 	configfs_unregister_subsystem(&gadget_subsys);
+ }
+ module_exit(gadget_cfs_exit);

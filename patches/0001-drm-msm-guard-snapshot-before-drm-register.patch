@@ -1,0 +1,23 @@
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -1109,6 +1109,9 @@
+ {
+ 	struct dpu_crtc_state *cstate, *old_cstate = to_dpu_crtc_state(crtc->state);
+ 
++	if (!old_cstate)
++		return NULL;
++
+ 	cstate = kmemdup(old_cstate, sizeof(*old_cstate), GFP_KERNEL);
+ 	if (!cstate) {
+ 		DPU_ERROR("failed to allocate state\n");
+--- a/drivers/gpu/drm/msm/disp/msm_disp_snapshot_util.c
++++ b/drivers/gpu/drm/msm/disp/msm_disp_snapshot_util.c
+@@ -104,6 +104,8 @@
+ 	ktime_get_real_ts64(&disp_state->time);
+ 
+ 	ddev = disp_state->drm_dev;
++	if (!ddev || !ddev->registered)
++		return;
+ 
+ 	drm_modeset_acquire_init(&ctx, 0);
+ 
