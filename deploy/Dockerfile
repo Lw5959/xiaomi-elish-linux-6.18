@@ -21,6 +21,7 @@ RUN if [ -n "${APT_MIRROR}" ] && [ -f /etc/apt/sources.list.d/debian.sources ]; 
     kmod \
     libelf-dev \
     libssl-dev \
+    openssl \
     lz4 \
     make \
     patch \

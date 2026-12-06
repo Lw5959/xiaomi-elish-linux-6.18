@@ -1,0 +1,125 @@
+on early-init
+    chmod 0666 /dev/dma_heap/system
+    chmod 0666 /dev/dri/card0
+    chmod 0666 /dev/dri/card1
+    chmod 0666 /dev/dri/renderD128
+    chmod 0666 /sys/class/backlight/ktz8866-backlight/brightness
+    chmod 0666 /sys/class/backlight/ktz8866-backlight/bl_power
+    start elish618_composer3
+    exec u:r:magisk:s0 0 0 -- /system/bin/sh /debug_ramdisk/elish618_early.sh
+    start elish618_watchdog
+
+on early-fs
+    chmod 0666 /dev/dma_heap/system
+    chmod 0666 /dev/dri/card0
+    chmod 0666 /dev/dri/card1
+    chmod 0666 /dev/dri/renderD128
+    chmod 0666 /sys/class/backlight/ktz8866-backlight/brightness
+    chmod 0666 /sys/class/backlight/ktz8866-backlight/bl_power
+    exec u:r:magisk:s0 0 0 -- /system/bin/sh /debug_ramdisk/elish618_props.sh
+    start elish618_keymint
+    start elish618_gatekeeper
+    start elish618_allocator
+    start elish618_composer3
+
+on post-fs
+    chmod 0666 /dev/ashmem
+    chmod 0666 /dev/dma_heap/system
+    chmod 0666 /dev/dri/card0
+    chmod 0666 /dev/dri/card1
+    chmod 0666 /dev/dri/renderD128
+    chmod 0666 /sys/class/backlight/ktz8866-backlight/brightness
+    chmod 0666 /sys/class/backlight/ktz8866-backlight/bl_power
+    exec u:r:magisk:s0 0 0 -- /system/bin/sh /debug_ramdisk/elish618_props.sh --post-fs
+    start elish618_allocator
+    start elish618_composer3
+    start elish618_bluetooth
+    start elish618_adb
+
+on property:bpf.progs_loaded=1
+    exec u:r:magisk:s0 0 0 -- /debug_ramdisk/elish618_gpumem_bpf
+
+on post-fs-data
+    exec u:r:magisk:s0 0 0 -- /system/bin/sh /debug_ramdisk/elish618_postfsdata.sh
+
+on load_persist_props_action
+    exec u:r:magisk:s0 0 0 -- /system/bin/sh /debug_ramdisk/elish618_props.sh
+
+on boot
+    chmod 0666 /dev/ashmem
+    chmod 0666 /dev/dma_heap/system
+    chmod 0666 /dev/dri/card0
+    chmod 0666 /dev/dri/card1
+    chmod 0666 /dev/dri/renderD128
+    chmod 0666 /dev/media0
+    chmod 0666 /dev/media1
+    chmod 0666 /dev/video0
+    chmod 0666 /dev/video1
+    chmod 0666 /dev/video2
+    chmod 0666 /dev/video3
+    exec u:r:magisk:s0 0 0 -- /debug_ramdisk/elish618_gpumem_bpf
+
+on shutdown
+    write /config/usb_gadget/g1/UDC ""
+
+service vendor.camera-provider-2-4 /system/bin/sh /debug_ramdisk/elish618_cam.sh
+    override
+    interface android.hardware.camera.provider@2.4::ICameraProvider legacy/0
+    class hal
+    user cameraserver
+    group audio camera input drmrpc system graphics oem_2907
+    ioprio rt 4
+    capabilities SYS_NICE
+    seclabel u:r:magisk:s0
+
+service elish618_keymint /system/bin/sh /debug_ramdisk/elish618_keymint.sh
+    class early_hal
+    user root
+    group root
+    seclabel u:r:magisk:s0
+
+service elish618_gatekeeper /debug_ramdisk/elish618_gatekeeper
+    class early_hal
+    user root
+    group root
+    seclabel u:r:magisk:s0
+    onrestart restart gatekeeperd
+
+service elish618_allocator /debug_ramdisk/elish618_allocator
+    class hal animation
+    user root
+    group root graphics
+    seclabel u:r:magisk:s0
+    onrestart restart surfaceflinger
+
+service elish618_composer3 /debug_ramdisk/elish618_composer3
+    class hal animation
+    user root
+    group root graphics
+    seclabel u:r:magisk:s0
+    onrestart restart surfaceflinger
+
+service elish618_bluetooth /debug_ramdisk/elish618_bluetooth
+    class hal
+    user root
+    group root bluetooth net_bt_admin
+    seclabel u:r:magisk:s0
+
+service elish618_adb /system/bin/sh /debug_ramdisk/elish618_adb.sh
+    class main
+    user root
+    group root
+    seclabel u:r:magisk:s0
+    oneshot
+
+service elish618_watchdog /system/bin/sh /debug_ramdisk/elish618_watchdog.sh
+    user root
+    group root
+    seclabel u:r:magisk:s0
+    oneshot
+
+service elish618_facesvc /system/bin/sh /debug_ramdisk/elish618_facesvc.sh
+    class late_start
+    user system
+    group system camera input graphics
+    seclabel u:r:magisk:s0

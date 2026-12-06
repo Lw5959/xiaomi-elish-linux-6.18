@@ -6,7 +6,7 @@
 
 面向小米平板 5 Pro Wi-Fi（代号 `elish`，型号 `M2105K81AC`，骁龙 870 / `SM8250`）的 **Linux 6.18.32 主线内核** 与用户态硬件抽象层桥接工程。
 
-在不修改平板原厂 `/system`、`/vendor`、`/mnt/vendor/persist`、`/data` 任何持久化分区的前提下，仅通过 `boot`、`vendor_boot`、`dtbo` 三个启动分区即可在原厂 **Xiaomi HyperOS 4（`OS4.0.0.42.XPYCNXM` / Android 17）** 系统上直接冷启动进入桌面，完成双路 120Hz 显示、触控与手写笔、8 扬声器外放、前后置相机、Wi-Fi 6、澎湃妙享跨屏协同、蓝牙、45 路传感器及锁屏密码/小米云服务等日常核心功能闭环，并支持随时一键无损切回原厂 Linux 4.19 内核。
+在不修改平板原厂 `/system`、`/vendor`、`/mnt/vendor/persist`、`/data` 任何持久化分区的前提下，仅通过 `boot`、`vendor_boot`、`dtbo` 三个启动分区即可在 **Xiaomi HyperOS 4（`OS4.0.6.0.XPYCNXM` / Android 17，亦兼容 `OS4.0.0.42`）** 系统上直接冷启动进入桌面，完成双路 120Hz 显示、0.31 秒开机画面交接、强制内核模块签名校验、Magisk `v31.1` / 无 Root 双启动镜像、2D 人脸解锁、触控与手写笔、8 扬声器外放、前后置相机、Wi-Fi 6、澎湃妙享跨屏协同、蓝牙、45 路传感器及锁屏密码/小米云服务等适配。
 
 ---
 
@@ -19,7 +19,7 @@
     <td align="center" width="46%" rowspan="2">
       <img src="docs/images/about-device-kernel-6.18.32.png" alt="澎湃 OS 4 全部参数与 Linux 6.18.32 内核信息" width="100%" />
       <br />
-      <sub><b>设置 -> 我的设备 -> 全部参数与信息</b><br />HyperOS <code>4.0.0.42.XPYCNXM</code> · Android 17 · 内核 <code>6.18.32-elish-6.18-exp</code></sub>
+      <sub><b>设置 -> 我的设备 -> 全部参数与信息</b><br />HyperOS <code>4.0.6.0.XPYCNXM.D01</code> · Android 17 · 内核 <code>6.18.32-elish-6.18-exp</code></sub>
     </td>
     <td align="center" width="54%">
       <img src="docs/images/desktop-home-hyperos4.png" alt="澎湃 OS 4 横屏桌面与组件渲染" width="100%" />
@@ -41,16 +41,16 @@
       <sub><b>锁屏原彩壁纸与充电状态上报</b><br />锁屏壁纸清晰显示，双串电芯 <code>bq27z561</code> 充电百分比与闪电图标正常同步</sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/images/xiaomi-cloud-services.png" alt="小米云服务配额与同步状态" width="100%" />
+      <img src="docs/images/magisk-v31.1.png" alt="Magisk v31.1 单流 Ramdisk 实机状态" width="100%" />
       <br />
-      <sub><b>小米云服务与凭据服务</b><br />纯软 <code>KeyMint / Gatekeeper / IMTService</code> 下云空间正常读取，无查找设备报错</sub>
+      <sub><b>Magisk <code>v31.1 (31100)</code> 单流 Ramdisk</b><br />标准单流 gzip CPIO，官方直修保留 <code>overlay.d/</code>；同时支持 <code>--no-root</code> 无 Root 镜像</sub>
     </td>
   </tr>
   <tr>
     <td align="center" colspan="2">
       <img src="docs/images/boot-splash-hyperos.png" alt="early-init 双路 C-PHY DSI 横屏澎湃开机画面" width="68%" />
       <br />
-      <sub><b>early-init 双通道 C-PHY DSI 横屏引导画面</b><br />关闭 <code>simpledrm</code> 抢占，冷启动约 3.8s 点亮原生横屏启动帧与动态加载点</sub>
+      <sub><b>early-init 双通道 C-PHY DSI 引导画面交接</b><br />保留 UEFI <code>cont-splash</code>（SMMU 1:1 映射 + MDSS/DPU PM + 双路 DSI PLL bias），单次 <code>0→1</code> 切屏黑屏约 <code>310 ms</code></sub>
     </td>
   </tr>
 </table>

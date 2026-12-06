@@ -101,28 +101,6 @@ static void unlock_miuicamera_device_gate(JNIEnv *env) {
         env, cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
     if (!load_mid || clear_exc(env)) return;
 
-    /* 先调用 Fe.c.I() 确保 Bv.i.b (Common 实例) 已完成懒加载，防止后续覆盖 Bv.i.a */
-    jclass fec_cls = load_app_class(env, cl, load_mid, "Fe.c");
-    if (fec_cls) {
-        jmethodID i_mid = (*env)->GetStaticMethodID(env, fec_cls, "I", "()Z");
-        if (i_mid && !clear_exc(env)) {
-            (void)(*env)->CallStaticBooleanMethod(env, fec_cls, i_mid);
-            clear_exc(env);
-        }
-    }
-
-    jclass bvi_cls = load_app_class(env, cl, load_mid, "Bv.i");
-    if (!bvi_cls) {
-        ALOGW("Bv.i class not found, skipping gate override");
-        return;
-    }
-
-    jfieldID a_fid = (*env)->GetStaticFieldID(env, bvi_cls, "a", "Ljava/lang/Boolean;");
-    if (!a_fid || clear_exc(env)) {
-        ALOGW("Bv.i.a field not found");
-        return;
-    }
-
     jclass bool_cls = (*env)->FindClass(env, "java/lang/Boolean");
     if (!bool_cls || clear_exc(env)) return;
     jfieldID false_fid = (*env)->GetStaticFieldID(env, bool_cls, "FALSE", "Ljava/lang/Boolean;");
@@ -130,10 +108,45 @@ static void unlock_miuicamera_device_gate(JNIEnv *env) {
     jobject bool_false = (*env)->GetStaticObjectField(env, bool_cls, false_fid);
     if (!bool_false || clear_exc(env)) return;
 
-    (*env)->SetStaticObjectField(env, bvi_cls, a_fid, bool_false);
-    if (!clear_exc(env)) {
-        ALOGI("unlocked MiuiCamera device gate (Bv.i.a = Boolean.FALSE)");
+    /* 自适应兼容 OS4.0.0.42 (Fe.c / Bv.i) 与 OS4.0.6.0 (He.c / He.e) 的 R8 混淆门控类 */
+    typedef struct {
+        const char *feat_cls;
+        const char *init_mid;
+        const char *gate_cls;
+        const char *gate_fid;
+    } CamGateSpec;
+    static const CamGateSpec kSpecs[] = {
+        { "Fe.c", "I", "Bv.i", "a" },
+        { "He.c", "I", "He.e", "a" },
+    };
+
+    for (size_t i = 0; i < sizeof(kSpecs) / sizeof(kSpecs[0]); i++) {
+        jclass gate_cls = load_app_class(env, cl, load_mid, kSpecs[i].gate_cls);
+        if (!gate_cls) continue;
+
+        jfieldID gate_fid = (*env)->GetStaticFieldID(
+            env, gate_cls, kSpecs[i].gate_fid, "Ljava/lang/Boolean;");
+        if (!gate_fid || clear_exc(env)) continue;
+
+        /* 先触发 Common 单例懒加载，防止后续首次访问时把门控字段重新覆盖为 TRUE */
+        jclass feat_cls = load_app_class(env, cl, load_mid, kSpecs[i].feat_cls);
+        if (feat_cls) {
+            jmethodID i_mid = (*env)->GetStaticMethodID(
+                env, feat_cls, kSpecs[i].init_mid, "()Z");
+            if (i_mid && !clear_exc(env)) {
+                (void)(*env)->CallStaticBooleanMethod(env, feat_cls, i_mid);
+                clear_exc(env);
+            }
+        }
+
+        (*env)->SetStaticObjectField(env, gate_cls, gate_fid, bool_false);
+        if (!clear_exc(env)) {
+            ALOGI("unlocked MiuiCamera device gate (%s.%s = Boolean.FALSE)",
+                  kSpecs[i].gate_cls, kSpecs[i].gate_fid);
+            return;
+        }
     }
+    ALOGW("no matching MiuiCamera gate class found, skipping gate override");
 }
 
 __attribute__((visibility("default")))

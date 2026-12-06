@@ -89,8 +89,9 @@ echo "==> [2.5/6] 编译主线 V4L2/MediaController Camera HAL3 (camera.qcom.so)
 "${CLANGXX64}" -std=c++20 -O2 -fPIC -shared -static-libstdc++ -Wall -Wextra -Werror \
   -I"${ROOT_DIR}/src" \
   -I"${ROOT_DIR}/src/include" \
+  -I"${ROOT_DIR}/src/camera" \
   -Wl,-soname,camera.qcom.so \
-  "${ROOT_DIR}/src/elish618_camera_hal.cpp" \
+  "${ROOT_DIR}/src/camera/"*.cpp \
   -L"${SYSROOT_LIBS}" \
   -lcamera_metadata -lcutils -llog -lm -ldl -lc \
   -o "${GFX_OUT}/lib64/camera.qcom.so"
@@ -103,14 +104,16 @@ echo "==> [2.5/6] 编译主线 V4L2/MediaController Camera HAL3 (camera.qcom.so)
 
 echo "==> [2.8/6] 编译主线 ALSA Audio Primary HAL (audio.primary.kona.so 64-bit & 32-bit)..."
 "${CLANG64}" -O2 -fPIC -shared -Wall -Wextra -Werror \
+  -I"${ROOT_DIR}/src/audio" \
   -Wl,-soname,audio.primary.kona.so \
-  "${ROOT_DIR}/src/elish618_audio_hal.c" \
+  "${ROOT_DIR}/src/audio/"*.c \
   -llog -lm -ldl -lc \
   -o "${GFX_OUT}/lib64/audio.primary.kona.so"
 
 "${CLANG32}" -O2 -fPIC -shared -Wall -Wextra -Werror \
+  -I"${ROOT_DIR}/src/audio" \
   -Wl,-soname,audio.primary.kona.so \
-  "${ROOT_DIR}/src/elish618_audio_hal.c" \
+  "${ROOT_DIR}/src/audio/"*.c \
   -llog -lm -ldl -lc \
   -o "${GFX_OUT}/lib32/audio.primary.kona.so"
 
@@ -124,10 +127,11 @@ echo "==> [3/6] 编译 AIDL IAllocator V2 (elish618_allocator)..."
 echo "==> [4/6] 编译 AIDL IComposer3 DRM/KMS 服务 (elish618_composer3)..."
 "${CLANGXX64}" -std=c++20 -O2 -fPIE -pie -static-libstdc++ \
   -I"${ROOT_DIR}/src" \
+  -I"${ROOT_DIR}/src/composer3" \
   -I"${ROOT_DIR}/src/include" \
   -I"${ROOT_DIR}/src/include/libdrm" \
   -I"${ROOT_DIR}/src/aidl/include" \
-  "${ROOT_DIR}/src/elish618_composer3.cpp" \
+  "${ROOT_DIR}/src/composer3/"*.cpp \
   "${AIDL_BUILD}/libelish618_aidl.a" \
   "${SYSROOT_LIBS}/libdrm.a" \
   -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined \
@@ -136,8 +140,9 @@ echo "==> [4/6] 编译 AIDL IComposer3 DRM/KMS 服务 (elish618_composer3)..."
 
 echo "==> [5/6] 编译纯软 AIDL IGatekeeper V1 与 BPF GPU 统计映射..."
 "${CLANGXX64}" -std=c++20 -O2 -fPIE -pie -static-libstdc++ \
+  -I"${ROOT_DIR}/src/gatekeeper" \
   -I"${ROOT_DIR}/src/aidl/include" \
-  "${ROOT_DIR}/src/elish618_gatekeeper.cpp" \
+  "${ROOT_DIR}/src/gatekeeper/"*.cpp \
   "${AIDL_BUILD}/libelish618_aidl.a" \
   -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined \
   -lbinder_ndk -llog -lm -ldl -lc \
@@ -148,7 +153,8 @@ python3 "${ROOT_DIR}/scripts/patch-libhwui-blur.py" \
 
 "${CLANG64}" -O2 -fPIE -pie \
   -I"${ROOT_DIR}/build" \
-  "${ROOT_DIR}/src/elish618_gpumem_bpf.c" \
+  -I"${ROOT_DIR}/src/gpumem_bpf" \
+  "${ROOT_DIR}/src/gpumem_bpf/"*.c \
   -ldl -lc \
   -o "${GFX_OUT}/elish618_gpumem_bpf"
 
@@ -179,7 +185,10 @@ echo "==> [5.5/6] 编译主线 AIDL IBluetoothHci V1 服务 (elish618_bluetooth)
   -lc \
   -o "${GFX_OUT}/elish618_hexagonrpcd"
 
-echo "==> [6/6] 编译纯软 AIDL KeyMint V5 宿主 (elish618_keymint)..."
+echo "==> [6/7] 编译纯软 AIDL KeyMint V5 宿主 (elish618_keymint) 并校验 Turnip 线性颜色附件补丁..."
+if [ -f "${GFX_OUT}/vulkan.adreno.so" ]; then
+  python3 "${ROOT_DIR}/scripts/patch-turnip-linear-sysmem.py" --target "${GFX_OUT}/vulkan.adreno.so"
+fi
 "${CLANG64}" -O2 -fPIE -nostartfiles \
   "${ROOT_DIR}/src/elish618_keymint.c" \
   "${SYSROOT_LIBS}/android.hardware.security.keymint-V5-ndk.so" \
@@ -189,6 +198,60 @@ echo "==> [6/6] 编译纯软 AIDL KeyMint V5 宿主 (elish618_keymint)..."
   -L"${SYSROOT_LIBS}" -Wl,--export-dynamic -Wl,--allow-shlib-undefined -Wl,-e,_start \
   -lkeymint_fake_latest -lbinder_ndk -lc++ -lc -ldl \
   -o "${ROOT_DIR}/build/elish618_keymint"
+
+echo "==> [7/7] 编译原生 2D 人脸识别系统服务 (elish618_facesvc.jar)..."
+resolve_sdk_root() {
+  local cand
+  for cand in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$(cd "${NDK_DIR}/../.." 2>/dev/null && pwd)" "${HOME}/Library/Android/sdk" "${HOME}/Android/Sdk"; do
+    if [ -n "${cand}" ] && [ -d "${cand}/platforms" ] && [ -d "${cand}/build-tools" ]; then
+      echo "${cand}"
+      return 0
+    fi
+  done
+  echo "错误: 未找到 Android SDK (platforms / build-tools)" >&2
+  exit 1
+}
+
+resolve_javac() {
+  if command -v javac >/dev/null 2>&1 && javac -version >/dev/null 2>&1; then
+    command -v javac
+    return 0
+  fi
+  local jcand
+  for jcand in "${JAVA_HOME:-}/bin/javac" "${HOME}/Library/Java/JavaVirtualMachines/"*/Contents/Home/bin/javac "/Library/Java/JavaVirtualMachines/"*/Contents/Home/bin/javac; do
+    if [ -x "${jcand}" ]; then
+      echo "${jcand}"
+      return 0
+    fi
+  done
+  echo "错误: 未找到可用的 JDK javac" >&2
+  exit 1
+}
+
+SDK_ROOT="$(resolve_sdk_root)"
+JAVAC_BIN="$(resolve_javac)"
+JAVA_HOME_DIR="$(cd "$(dirname "${JAVAC_BIN}")/.." && pwd)"
+export JAVA_HOME="${JAVA_HOME_DIR}"
+
+ANDROID_JAR="$(ls -1 "${SDK_ROOT}/platforms/"android-*/android.jar 2>/dev/null | sort -V | tail -n 1)"
+D8_BIN="$(ls -1 "${SDK_ROOT}/build-tools/"*/d8 2>/dev/null | sort -V | tail -n 1)"
+FACE_CLASSES_DIR="${ROOT_DIR}/build/face-classes"
+
+rm -rf "${FACE_CLASSES_DIR}" "${GFX_OUT}/elish618_facesvc.jar"
+mkdir -p "${FACE_CLASSES_DIR}"
+"${JAVAC_BIN}" --release 17 -encoding UTF-8 \
+  -classpath "${ANDROID_JAR}" \
+  -d "${FACE_CLASSES_DIR}" \
+  "${ROOT_DIR}/src/face/"*.java
+
+CLASS_FILES=()
+while IFS= read -r -d '' cf; do
+  CLASS_FILES+=("${cf}")
+done < <(find "${FACE_CLASSES_DIR}" -name "*.class" -print0)
+
+"${D8_BIN}" --min-api 35 --lib "${ANDROID_JAR}" \
+  --output "${GFX_OUT}/elish618_facesvc.jar" \
+  "${CLASS_FILES[@]}"
 
 chmod +x "${GFX_OUT}/elish618_allocator" \
          "${GFX_OUT}/elish618_composer3" \

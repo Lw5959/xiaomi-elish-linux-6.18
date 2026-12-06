@@ -1,0 +1,443 @@
+From: elish-6.18.32 maintainer
+Subject: [PATCH] drm/msm, nt36523, ktz8866 & arm-smmu: preserve UEFI cont-splash until first commit
+
+Keep the bootloader continuous splash framebuffer (0x9c000000, unlocked padlock +
+MI logo + Powered by android) scanning uninterrupted across Linux DRM/SMMU probe
+until userspace composer performs its first atomic commit:
+
+1. panel-novatek-nt36523: acquire reset-gpios with GPIOD_ASIS during probe and
+   enforce output direction inside nt36523_reset(), avoiding premature panel reset.
+2. arm-smmu: for qcom,sm8250-mdss paging domains, identity-map the /chosen
+   simple-framebuffer region read-only right before installing S2CR_TYPE_TRANS so
+   active DPU scanout transitions cleanly without SMMU translation faults.
+3. msm_kms / msm_gem: reserve that simple-framebuffer IOVA range in the display
+   drm_mm allocator so future GEM mappings cannot collide with it.
+4. msm_mdss: hold one MDSS runtime PM ref during child DSI/PHY probe when
+   simple-framebuffer is present, handing it off once dpu_kms_hw_init() holds PM.
+5. dsi_phy_7nm: detect active UEFI DSI0/DSI1 PLL bias at dsi_pll_7nm_init() and
+   hold pll_enable_cnt=1 until first dsi_7nm_phy_enable()/vco_prepare(), preventing
+   probe-time shutdown of the live video-mode DSI PLL.
+6. dpu_kms: when any DPU INTF timing engine is already enabled at hw_init time,
+   hold one runtime PM ref until the first dpu_kms_enable_commit(), where UEFI
+   timing engines are cleanly turned off before the first DRM modeset.
+7. ktz8866: preserve BL_EN_BIT while writing current-num-sinks mask in probe.
+---
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -439,6 +439,22 @@
+ {
+ 	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
+ 	pm_runtime_get_sync(&dpu_kms->pdev->dev);
++	if (atomic_xchg(&dpu_kms->cont_splash_pm_held, 0)) {
++		int i;
++
++		for (i = INTF_0; i < INTF_MAX; i++) {
++			struct dpu_hw_intf *hw_intf = dpu_rm_get_intf(&dpu_kms->rm, i);
++			struct dpu_hw_intf_status st = {};
++
++			if (hw_intf && hw_intf->ops.get_status && hw_intf->ops.enable_timing) {
++				hw_intf->ops.get_status(hw_intf, &st);
++				if (st.is_en)
++					hw_intf->ops.enable_timing(hw_intf, 0);
++			}
++		}
++		usleep_range(12000, 14000);
++		pm_runtime_put(&dpu_kms->pdev->dev);
++	}
+ }
+ 
+ static void dpu_kms_disable_commit(struct msm_kms *kms)
+@@ -889,6 +905,9 @@
+ {
+ 	int i;
+ 
++	if (atomic_xchg(&dpu_kms->cont_splash_pm_held, 0))
++		pm_runtime_put_sync(&dpu_kms->pdev->dev);
++
+ 	dpu_kms->hw_intr = NULL;
+ 
+ 	/* safe to call these more than once during shutdown */
+@@ -1168,6 +1187,8 @@
+ 	rc = pm_runtime_resume_and_get(&dpu_kms->pdev->dev);
+ 	if (rc < 0)
+ 		goto error;
++	/* DPU 已持有父设备 MDSS 的 runtime PM 引用，安全交接并释放 probe 阶段临时引用 */
++	msm_mdss_release_splash_pm(dpu_kms->pdev->dev.parent);
+ 
+ 	core_rev = readl_relaxed(dpu_kms->mmio + 0x0);
+ 
+@@ -1287,7 +1308,28 @@
+ 
+ 	dpu_vbif_init_memtypes(dpu_kms);
+ 
+-	pm_runtime_put_sync(&dpu_kms->pdev->dev);
++	{
++		bool splash_active = false;
++
++		for (i = INTF_0; i < INTF_MAX; i++) {
++			struct dpu_hw_intf *hw_intf = dpu_rm_get_intf(&dpu_kms->rm, i);
++			struct dpu_hw_intf_status st = {};
++
++			if (hw_intf && hw_intf->ops.get_status) {
++				hw_intf->ops.get_status(hw_intf, &st);
++				if (st.is_en) {
++					splash_active = true;
++					break;
++				}
++			}
++		}
++		if (splash_active) {
++			atomic_set(&dpu_kms->cont_splash_pm_held, 1);
++			pr_info("cont-splash active: holding DPU runtime PM until first commit\n");
++		} else {
++			pm_runtime_put_sync(&dpu_kms->pdev->dev);
++		}
++	}
+ 
+ 	return 0;
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h
+@@ -88,6 +88,7 @@
+ 
+ 	struct platform_device *pdev;
+ 	bool rpm_enabled;
++	atomic_t cont_splash_pm_held;
+ 
+ 	struct clk_bulk_data *clocks;
+ 	size_t num_clocks;
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+@@ -96,6 +96,8 @@
+ 	 */
+ 	spinlock_t pll_enable_lock;
+ 	int pll_enable_cnt;
++	/* 标记 UEFI 启动时已开启的 PLL bias，首次 DRM modeset 接管时幂等释放 */
++	bool boot_pll_held;
+ 
+ 	struct pll_7nm_cached_state cached_state;
+ 
+@@ -420,6 +422,21 @@
+ 	ndelay(250);
+ }
+ 
++static void dsi_pll_release_boot_bias(struct dsi_pll_7nm *pll)
++{
++	unsigned long flags;
++
++	if (!pll)
++		return;
++	spin_lock_irqsave(&pll->pll_enable_lock, flags);
++	if (pll->boot_pll_held) {
++		pll->boot_pll_held = false;
++		if (pll->pll_enable_cnt > 0)
++			pll->pll_enable_cnt--;
++	}
++	spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
++}
++
+ static void dsi_pll_enable_pll_bias(struct dsi_pll_7nm *pll)
+ {
+ 	unsigned long flags;
+@@ -428,6 +445,11 @@
+ 	spin_lock_irqsave(&pll->pll_enable_lock, flags);
+ 	pll->pll_enable_cnt++;
+ 	WARN_ON(pll->pll_enable_cnt == INT_MAX);
++	if (pll->boot_pll_held) {
++		/* UEFI 已点亮并锁定该 PLL bias，probe 读取寄存器期间不重复写入以免产生毛刺 */
++		spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
++		return;
++	}
+ 
+ 	data = readl(pll->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
+ 	data |= DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
+@@ -493,6 +515,8 @@
+ 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
+ 	int rc;
+ 
++	dsi_pll_release_boot_bias(pll_7nm);
++	dsi_pll_release_boot_bias(pll_7nm->slave);
+ 	dsi_pll_enable_pll_bias(pll_7nm);
+ 	if (pll_7nm->slave)
+ 		dsi_pll_enable_pll_bias(pll_7nm->slave);
+@@ -874,6 +898,22 @@
+ 
+ 	pll_7nm->phy = phy;
+ 
++	{
++		u32 pll_ctrl = readl(phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
++		u32 cmn_ctrl = readl(phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0);
++		u32 mux_val = readl(phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
++
++		/* 双 DSI bonded 模式下 master 开启 PLL_CNTRL，slave 同样开启 PLL_SHUTDOWNB 与 SYSTEM_MUXES */
++		if ((cmn_ctrl & DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB) &&
++		    ((pll_ctrl & BIT(0)) || (mux_val & 0xc0))) {
++			pll_7nm->pll_enable_cnt = 1;
++			pll_7nm->boot_pll_held = true;
++			dev_info(&pdev->dev,
++				 "DSI%d PLL bias active at boot (ctrl=0x%x cmn=0x%x mux=0x%x): preserving\n",
++				 phy->id, pll_ctrl, cmn_ctrl, mux_val);
++		}
++	}
++
+ 	ret = pll_7nm_register(pll_7nm, phy->provided_clocks->hws);
+ 	if (ret) {
+ 		DRM_DEV_ERROR(&pdev->dev, "failed to register PLL: %d\n", ret);
+@@ -969,6 +1009,8 @@
+ 	u32 glbl_rescode_top_ctrl, glbl_rescode_bot_ctrl;
+ 	u32 data;
+ 
++	if (phy->vco_hw)
++		dsi_pll_release_boot_bias(to_pll_7nm(phy->vco_hw));
+ 	DBG("");
+ 
+ 	if (phy->cphy_mode)
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -429,9 +429,11 @@
+ #ifdef CONFIG_DRM_MSM_MDSS
+ void msm_mdss_register(void);
+ void msm_mdss_unregister(void);
++void msm_mdss_release_splash_pm(struct device *dev);
+ #else
+ static inline void msm_mdss_register(void) {}
+ static inline void msm_mdss_unregister(void) {}
++static inline void msm_mdss_release_splash_pm(struct device *dev) {}
+ #endif
+ 
+ #ifdef CONFIG_DEBUG_FS
+diff --git a/drivers/gpu/drm/msm/msm_gem.h b/drivers/gpu/drm/msm/msm_gem.h
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/msm/msm_gem.h
++++ b/drivers/gpu/drm/msm/msm_gem.h
+@@ -150,6 +150,9 @@
+ 	 * situation, where the logical device needs to be re-created.
+ 	 */
+ 	bool unusable;
++
++	/** @cont_splash_node: Reserved 1:1 IOVA range for UEFI cont-splash */
++	struct drm_mm_node cont_splash_node;
+ };
+ #define to_msm_vm(x) container_of(x, struct msm_gem_vm, base)
+ 
+diff --git a/drivers/gpu/drm/msm/msm_gem_vma.c b/drivers/gpu/drm/msm/msm_gem_vma.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/msm/msm_gem_vma.c
++++ b/drivers/gpu/drm/msm/msm_gem_vma.c
+@@ -160,6 +160,9 @@
+ {
+ 	struct msm_gem_vm *vm = container_of(gpuvm, struct msm_gem_vm, base);
+ 
++	if (drm_mm_node_allocated(&vm->cont_splash_node))
++		drm_mm_remove_node(&vm->cont_splash_node);
++
+ 	drm_mm_takedown(&vm->mm);
+ 	if (vm->mmu)
+ 		vm->mmu->funcs->destroy(vm->mmu);
+diff --git a/drivers/gpu/drm/msm/msm_kms.c b/drivers/gpu/drm/msm/msm_kms.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/msm/msm_kms.c
++++ b/drivers/gpu/drm/msm/msm_kms.c
+@@ -7,6 +7,8 @@
+ 
+ #include <linux/aperture.h>
+ #include <linux/kthread.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
+ #include <linux/sched/mm.h>
+ #include <uapi/linux/sched/types.h>
+ 
+@@ -211,6 +213,26 @@
+ 		return vm;
+ 	}
+ 
++	/* Reserve UEFI simple-framebuffer 1:1 IOVA range mapped by arm-smmu */
++	{
++		struct device_node *fb_np =
++			of_find_compatible_node(NULL, NULL, "simple-framebuffer");
++		if (fb_np) {
++			struct resource res;
++
++			if (of_address_to_resource(fb_np, 0, &res) == 0 &&
++			    resource_size(&res) > 0) {
++				struct msm_gem_vm *mvm = to_msm_vm(vm);
++
++				mvm->cont_splash_node.start = res.start;
++				mvm->cont_splash_node.size = resource_size(&res);
++				if (drm_mm_reserve_node(&mvm->mm, &mvm->cont_splash_node))
++					dev_warn(mdp_dev, "failed to reserve cont-splash IOVA %pR\n", &res);
++			}
++			of_node_put(fb_np);
++		}
++	}
++
+ 	msm_mmu_set_fault_handler(to_msm_vm(vm)->mmu, kms, msm_kms_fault_handler);
+ 
+ 	return vm;
+diff --git a/drivers/gpu/drm/msm/msm_mdss.c b/drivers/gpu/drm/msm/msm_mdss.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/msm/msm_mdss.c
++++ b/drivers/gpu/drm/msm/msm_mdss.c
+@@ -44,6 +44,7 @@
+ 	struct icc_path *mdp_path[2];
+ 	u32 num_mdp_paths;
+ 	struct icc_path *reg_bus_path;
++	atomic_t cont_splash_pm_held;
+ };
+ 
+ static int msm_mdss_parse_data_bus_icc_path(struct device *dev,
+@@ -324,11 +325,23 @@
+ 	return 0;
+ }
+ 
++void msm_mdss_release_splash_pm(struct device *dev)
++{
++	struct msm_mdss *mdss;
++
++	if (!dev)
++		return;
++	mdss = dev_get_drvdata(dev);
++	if (mdss && atomic_xchg(&mdss->cont_splash_pm_held, 0))
++		pm_runtime_put(dev);
++}
++
+ static void msm_mdss_destroy(struct msm_mdss *msm_mdss)
+ {
+ 	struct platform_device *pdev = to_platform_device(msm_mdss->dev);
+ 	int irq;
+ 
++	msm_mdss_release_splash_pm(msm_mdss->dev);
+ 	pm_runtime_suspend(msm_mdss->dev);
+ 	pm_runtime_disable(msm_mdss->dev);
+ 	irq_domain_remove(msm_mdss->irq_controller.domain);
+@@ -510,6 +523,20 @@
+ 
+ 	platform_set_drvdata(pdev, mdss);
+ 
++	/* 子设备 DSI/PHY probe 期间保持 MDSS runtime PM，防止中途关断 MDP/AXI/AHB 时钟导致第一屏黑屏 */
++	{
++		struct device_node *fb_np =
++			of_find_compatible_node(NULL, NULL, "simple-framebuffer");
++
++		if (fb_np) {
++			of_node_put(fb_np);
++			if (pm_runtime_resume_and_get(dev) == 0) {
++				atomic_set(&mdss->cont_splash_pm_held, 1);
++				dev_info(dev, "cont-splash: holding MDSS runtime PM during probe\n");
++			}
++		}
++	}
++
+ 	/*
+ 	 * MDP5/DPU based devices don't have a flat hierarchy. There is a top
+ 	 * level parent: MDSS, and children: MDP5/DPU, DSI, HDMI, eDP etc.
+diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36523.c b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
+index 111111111111..222222222222 100644
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36523.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36523.c
+@@ -982,7 +982,7 @@
+ 
+ static void nt36523_reset(struct panel_info *pinfo)
+ {
+-	gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
++	gpiod_direction_output(pinfo->reset_gpio, 1);
+ 	usleep_range(12000, 13000);
+ 	gpiod_set_value_cansleep(pinfo->reset_gpio, 0);
+ 	usleep_range(12000, 13000);
+@@ -1173,7 +1173,7 @@
+ 	if (IS_ERR(pinfo->vddio))
+ 		return dev_err_probe(dev, PTR_ERR(pinfo->vddio), "failed to get vddio regulator\n");
+ 
+-	pinfo->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	pinfo->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_ASIS);
+ 	if (IS_ERR(pinfo->reset_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(pinfo->reset_gpio), "failed to get reset gpio\n");
+ 
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu.c b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+index 111111111111..222222222222 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -1165,6 +1165,44 @@
+ 	}
+ }
+ 
++static void arm_smmu_map_qcom_cont_splash(struct iommu_domain *domain,
++					  struct arm_smmu_domain *smmu_domain,
++					  struct device *dev)
++{
++	struct io_pgtable_ops *ops = smmu_domain->pgtbl_ops;
++	struct device_node *np;
++	struct resource res;
++	resource_size_t size;
++	int ret;
++
++	if (!ops || !dev->of_node ||
++	    !of_device_is_compatible(dev->of_node, "qcom,sm8250-mdss"))
++		return;
++
++	np = of_find_compatible_node(NULL, NULL, "simple-framebuffer");
++	if (!np)
++		return;
++
++	ret = of_address_to_resource(np, 0, &res);
++	of_node_put(np);
++	if (ret)
++		return;
++
++	size = resource_size(&res);
++	if (!size || !PAGE_ALIGNED(res.start) || !PAGE_ALIGNED(size))
++		return;
++
++	if (ops->iova_to_phys && ops->iova_to_phys(ops, res.start))
++		return;
++
++	ret = iommu_map(domain, res.start, res.start, size,
++			IOMMU_READ | IOMMU_NOEXEC, GFP_KERNEL);
++	if (ret)
++		dev_warn(dev, "cont-splash 1:1 IOMMU map %pR failed: %d\n", &res, ret);
++	else
++		dev_info(dev, "mapped cont-splash 1:1 RO at %pR\n", &res);
++}
++
+ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
+ {
+ 	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
+@@ -1204,6 +1242,9 @@
+ 		goto rpm_put;
+ 	}
+ 
++	/* Keep UEFI cont-splash framebuffer mapped 1:1 before switching S2CR */
++	arm_smmu_map_qcom_cont_splash(domain, smmu_domain, dev);
++
+ 	/* Looks ok, so add the device to the domain */
+ 	arm_smmu_master_install_s2crs(cfg, S2CR_TYPE_TRANS,
+ 				      smmu_domain->cfg.cbndx, fwspec);
+diff --git a/drivers/video/backlight/ktz8866.c b/drivers/video/backlight/ktz8866.c
+index 111111111111..222222222222 100644
+--- a/drivers/video/backlight/ktz8866.c
++++ b/drivers/video/backlight/ktz8866.c
+@@ -97,11 +97,12 @@
+ {
+ 	unsigned int val = 0;
+ 
++	/* 仅更新电流通道掩码，保留 UEFI 已开启的 BL_EN_BIT，避免 probe 阶段短暂闪黑 */
+ 	if (!of_property_read_u32(ktz->client->dev.of_node, "current-num-sinks", &val))
+-		ktz8866_write(ktz, BL_EN, BIT(val) - 1);
++		ktz8866_update_bits(ktz, BL_EN, BIT(6) - 1, BIT(val) - 1);
+ 	else
+ 		/* Enable all 6 current sinks if the number of current sinks isn't specified. */
+-		ktz8866_write(ktz, BL_EN, BIT(6) - 1);
++		ktz8866_update_bits(ktz, BL_EN, BIT(6) - 1, BIT(6) - 1);
+ 
+ 	if (!of_property_read_u32(ktz->client->dev.of_node, "kinetic,current-ramp-delay-ms", &val)) {
+ 		if (val <= 128)
+-- 
+2.47.0

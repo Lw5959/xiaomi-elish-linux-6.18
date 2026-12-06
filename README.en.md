@@ -4,7 +4,7 @@
   <a href="README.md">简体中文</a> · <b>English</b>
 </p>
 
-Mainline **Linux 6.18.32** kernel patches, ABL device-tree adaptation, and a zero-partition-modification userspace HAL stack for **Xiaomi Pad 5 Pro Wi-Fi** (`elish` / `M2105K81AC`, Qualcomm Snapdragon 870 / `SM8250`) running **Xiaomi HyperOS 4 (`OS4.0.0.42.XPYCNXM` / Android 17)**.
+Mainline **Linux 6.18.32** kernel patches, ABL device-tree adaptation, and a zero-partition-modification userspace HAL stack for **Xiaomi Pad 5 Pro Wi-Fi** (`elish` / `M2105K81AC`, Qualcomm Snapdragon 870 / `SM8250`) running **Xiaomi HyperOS 4 (`OS4.0.6.0.XPYCNXM` / Android 17, also compatible with `OS4.0.0.42`)**.
 
 Without modifying `/system`, `/vendor`, `/mnt/vendor/persist`, or `/data`, the entire mainline adaptation boots cleanly via `boot`, `vendor_boot`, and `dtbo` using an in-memory `overlay.d` layer. Stock Linux 4.19 can be restored bit-for-bit at any time with a single command.
 

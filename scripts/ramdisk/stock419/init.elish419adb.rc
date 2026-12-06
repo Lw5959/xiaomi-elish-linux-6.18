@@ -1,0 +1,14 @@
+service adbd /system/bin/true
+    override
+    disabled
+    oneshot
+
+on post-fs
+    start elish419_adb
+
+service elish419_adb /system/bin/sh /debug_ramdisk/elish419_adb.sh
+    class main
+    user root
+    group root
+    seclabel u:r:magisk:s0
+    oneshot
