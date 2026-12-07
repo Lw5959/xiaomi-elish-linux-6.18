@@ -67,12 +67,24 @@ audio_devices_t out_get_device(const audio_stream_t *s) {
 }
 
 int out_set_device(audio_stream_t *s, audio_devices_t device) {
-    ((elish_stream_out_t *)s)->devices = device;
+    elish_stream_out_t *out = (elish_stream_out_t *)s;
+    out->devices = device;
+    configure_playback_route((device & AUDIO_DEVICE_OUT_WIRED_MASK) != 0);
     return 0;
 }
 
 int out_set_parameters(audio_stream_t *s, const char *kv_pairs) {
-    (void)s; (void)kv_pairs;
+    elish_stream_out_t *out = (elish_stream_out_t *)s;
+    if (kv_pairs) {
+        const char *p = strstr(kv_pairs, "routing=");
+        if (p) {
+            unsigned long dev = strtoul(p + 8, NULL, 0);
+            if (dev != 0) {
+                out->devices = (audio_devices_t)dev;
+                configure_playback_route((out->devices & AUDIO_DEVICE_OUT_WIRED_MASK) != 0);
+            }
+        }
+    }
     return 0;
 }
 
@@ -187,6 +199,7 @@ ssize_t out_write(audio_stream_out_t *s, const void *buffer, size_t bytes) {
     bool wrote_hw = false;
     pthread_mutex_lock(&adev->out_pcm_lock);
     if (adev->shared_out_fd < 0) {
+        configure_playback_route((out->devices & AUDIO_DEVICE_OUT_WIRED_MASK) != 0);
         adev->shared_out_fd = open_alsa_pcm("/dev/snd/pcmC0D0p", false);
     }
     if (adev->shared_out_fd >= 0) {
@@ -358,7 +371,7 @@ ssize_t in_read(audio_stream_in_t *s, void *buffer, size_t bytes) {
     uint32_t out_ch = (in->channel_mask == AUDIO_CHANNEL_IN_MONO) ? 1U : 2U;
 
     pthread_mutex_lock(&in->lock);
-    if (in->standby) {
+    if (in->standby || in->pcm_fd < 0) {
         in->standby = false;
         in->pcm_fd = open_alsa_pcm("/dev/snd/pcmC0D1c", true);
     }
@@ -382,8 +395,20 @@ ssize_t in_read(audio_stream_in_t *s, void *buffer, size_t bytes) {
             }
         }
         if (rc < 0 && (errno == EPIPE || errno == ESTRPIPE)) {
-            ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_PREPARE, 0);
-            rc = ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer);
+            /* 与播放通路一致：主线 q6asm-dai 遇到 XRUN/挂起必须 close 后完整重开，避免直接 PREPARE 泄漏 ADSP 会话 */
+            ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_DROP, 0);
+            close(in->pcm_fd);
+            in->pcm_fd = open_alsa_pcm("/dev/snd/pcmC0D1c", true);
+            if (in->pcm_fd >= 0) {
+                rc = ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer);
+                if (rc < 0 && errno == EAGAIN) {
+                    pfd.fd = in->pcm_fd;
+                    pfd.revents = 0;
+                    if (poll(&pfd, 1, 60) > 0 && (pfd.revents & POLLIN)) {
+                        rc = ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer);
+                    }
+                }
+            }
         }
 
         if (rc == 0 && xfer.result > 0) {
@@ -403,8 +428,13 @@ ssize_t in_read(audio_stream_in_t *s, void *buffer, size_t bytes) {
             }
             got_hw = true;
         } else if (rc < 0 && errno != EAGAIN) {
-            close(in->pcm_fd);
-            in->pcm_fd = -1;
+            ALOGW("ALSA capture read failed (%s), resetting pcmC0D1c", strerror(errno));
+            if (in->pcm_fd >= 0) {
+                ioctl(in->pcm_fd, SNDRV_PCM_IOCTL_DROP, 0);
+                close(in->pcm_fd);
+                in->pcm_fd = -1;
+            }
+            in->standby = true;
         }
     }
 

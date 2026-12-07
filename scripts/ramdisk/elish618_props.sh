@@ -211,5 +211,8 @@ if [ -x /debug_ramdisk/resetprop ]; then
   /debug_ramdisk/resetprop persist.sys.usb.config adb 2>/dev/null || true
   /debug_ramdisk/resetprop sys.usb.config adb 2>/dev/null || true
   /debug_ramdisk/resetprop sys.usb.state adb 2>/dev/null || true
+  # 蓝牙音频强制走 AOSP 软件编码 (android.hardware.bluetooth.audio@2.0)，避免调用已剥离的高通 4.19 offload HAL
+  /debug_ramdisk/resetprop persist.bluetooth.a2dp_offload.disabled true 2>/dev/null || true
+  /debug_ramdisk/resetprop ro.bluetooth.a2dp_offload.supported false 2>/dev/null || true
   logk "early-fs resetprop done (egl=$(getprop ro.hardware.egl) re=$(getprop debug.renderengine.backend) usb=$(getprop persist.sys.usb.config))"
 fi

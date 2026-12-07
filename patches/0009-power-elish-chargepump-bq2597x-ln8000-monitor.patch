@@ -1,0 +1,1208 @@
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1097,4 +1097,13 @@
+ 	  the state of charge, temperature, cycle count, actual and design
+ 	  capacity, etc.
+ 
++config CHARGER_ELISH_CHARGEPUMP_MON
++	tristate "Xiaomi Pad 5 Pro (elish) dual SC8551/BQ25970 & LN8000 PPS 67W charger"
++	depends on I2C
++	help
++	  Dual switched-capacitor 2:1 charge pump driver (TI BQ25970 /
++	  Southchip SC8551 and LionSemi LN8000) with USB-PD PPS closed-loop
++	  control and hardware OVP/OCP/OTP/watchdog protection for Xiaomi
++	  Pad 5 Pro (elish).
++
+ endif # POWER_SUPPLY
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -124,3 +124,4 @@
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
++obj-$(CONFIG_CHARGER_ELISH_CHARGEPUMP_MON)	+= elish_chargepump_mon.o
+--- /dev/null
++++ b/drivers/power/supply/elish_chargepump_mon.c
+@@ -0,0 +1,1139 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * elish_chargepump_mon.c — 小米平板 5 Pro (elish) 双电荷泵 + USB-PD PPS 67W 快充驱动
++ *
++ * 硬件拓扑 (挂载于 i2c15)：
++ *   - 主/从双 2:1 电荷泵并联分流：TI BQ25970 / 南芯 SC8551 (master@0x65, slave@0x66)
++ *     或 LionSemi LN8000 (master@0x5b, slave@0x51，仅监测模式)
++ *   - 并联双电芯电量计：bq27z561-0 + bq27z561-1
++ *   - USB-PD 3.0 / PPS 控制器：tcpm-source-psy-c440000.spmi:pmic@2:typec@1500
++ *
++ * 安全保护策略：
++ *   1. 对齐原厂 elish 硬件保护阈值：BAT_OVP=4550mV, BUS_OVP=12000mV,
++ *      BUS_OCP=3800mA(master)/3500mA(slave), 硬件 5s 看门狗自动关断。
++ *   2. 仅在充电头支持 USB-PD PPS 且双电芯电压(3.4V..4.42V)、温度(10C..43C)、
++ *      芯片结温(<85C) 均满足安全区间时开启 2:1 直充，插电脑 5V USB 时完全静默。
++ *   3. 满充(>=4.45V 或电流<700mA)、超温、硬件故障标志或拔线时立刻关断双电荷泵并回退普通 PD。
++ */
++
++#include <linux/device/class.h>
++#include <linux/i2c.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/power_supply.h>
++#include <linux/workqueue.h>
++
++/* BQ25970 / SC8551 寄存器定义 */
++#define BQ2597X_REG_BAT_OVP		0x00	/* 3500mV + val*10mV, bit7=disable */
++#define BQ2597X_REG_BUS_OVP		0x06	/* 6000mV + val*50mV, bit7=disable */
++#define BQ2597X_REG_BUS_OCP		0x08	/* 1000mA + val*50mA, bit7=disable */
++#define BQ2597X_REG_REG_CTRL		0x0b	/* bit7=REG_RST, bit2=WD_DIS, bit1:0=WD(00=0.5s,01=1s,10=5s,11=30s) */
++#define BQ2597X_REG_CHG_CTRL		0x0c	/* bit7=CHG_EN, bit6:5=FSW */
++#define BQ2597X_CHG_EN_MASK		BIT(7)
++#define BQ2597X_REG_FLT_FLAG		0x11	/* OVP/OCP/TS/TDIE 故障标志 */
++#define BQ2597X_REG_PART_INFO		0x13
++#define BQ2597X_PART_ID_MASK		0x0f
++#define BQ2597X_PART_ID_BQ25970		0x00
++#define BQ2597X_PART_ID_SC8551		0x01
++#define BQ2597X_PART_ID_SC8551A		0x03
++#define BQ2597X_REG_ADC_CTRL		0x14	/* bit7=ADC_EN */
++#define BQ2597X_ADC_EN_MASK		BIT(7)
++#define BQ2597X_REG_IBUS_ADC1		0x16	/* 1 mA/LSB */
++#define BQ2597X_REG_VBUS_ADC1		0x18	/* 1 mV/LSB */
++#define BQ2597X_REG_VBAT_ADC1		0x1e	/* 1 mV/LSB */
++#define BQ2597X_REG_TDIE_ADC1		0x24	/* 0.5 C/LSB */
++
++/* LN8000 只读寄存器 */
++#define LN8000_REG_DEVICE_ID		0x00
++#define LN8000_DEVICE_ID_VAL		0x42
++#define LN8000_REG_SYS_STS		0x02
++#define LN8000_SYS_STS_SWITCHING_MASK	BIT(1)
++
++/* PPS 闭环安全边界 */
++#define ELISH_CP_VBAT_MIN_MV		3400
++#define ELISH_CP_VBAT_START_MAX_MV	4380
++#define ELISH_CP_VBAT_STOP_MV		4450
++#define ELISH_CP_TBAT_MIN_DECIC		100	/* 10.0 C */
++#define ELISH_CP_TBAT_COOL_DECIC	390	/* 39.0 C 温控降流阈值 */
++#define ELISH_CP_TBAT_MAX_DECIC		430	/* 43.0 C */
++#define ELISH_CP_TDIE_MAX_DECIC		850	/* 85.0 C */
++#define ELISH_CP_PPS_MIN_MV		7600
++#define ELISH_CP_PPS_MAX_MV		11000
++#define ELISH_CP_PPS_INIT_MA		2000
++#define ELISH_CP_PPS_STEP_MA		200
++#define ELISH_CP_PPS_MAX_MA		6000	/* 11V * 6A ≈ 66W */
++#define ELISH_CP_PPS_WARM_MA		3500
++#define ELISH_CP_SLAVE_ON_MA		2200
++#define ELISH_CP_POLL_MS		1500
++#define ELISH_CP_IDLE_POLL_MS		3000
++
++static bool fast_charge_enable = true;
++module_param(fast_charge_enable, bool, 0644);
++MODULE_PARM_DESC(fast_charge_enable, "Enable dual SC8551/BQ25970 + USB-PD PPS 67W fast charging");
++
++enum elish_cp_chip_type {
++	CP_CHIP_BQ2597X_MASTER = 0,
++	CP_CHIP_BQ2597X_SLAVE,
++	CP_CHIP_LN8000_MASTER,
++	CP_CHIP_LN8000_SLAVE,
++};
++
++struct elish_cp_chip_cfg {
++	enum elish_cp_chip_type type;
++	const char *psy_name;		/* 必须 < 20 字符满足 thermal_zone 名称限制 */
++	const char *manufacturer;
++	bool is_ln8000;
++	bool is_master;
++	u8 bus_ocp_reg;
++};
++
++struct elish_cp_mon {
++	struct i2c_client *client;
++	const struct elish_cp_chip_cfg *cfg;
++	struct power_supply_desc psy_desc;
++	struct power_supply *psy;
++	struct power_supply_desc usb_psy_desc;
++	struct power_supply *usb_psy;
++	struct workqueue_struct *wq;
++	struct delayed_work pps_work;
++	struct work_struct qc_notify_work;
++	struct notifier_block psy_nb;
++	bool psy_nb_registered;
++	struct mutex lock;
++	const char *model_name;
++	u8 chip_id;
++	bool cp_active;
++	bool pps_active;
++	bool pps_probed;
++	int detected_pps_w;
++	bool mi_pd_auth;
++	int pps_eagain_cnt;
++	int last_qc_type;
++	int last_qc_online;
++	int last_vmax_uv;
++	int last_cmax_ua;
++	int req_mv;
++	int req_ma;
++	int low_curr_cnt;
++};
++
++static void elish_emit_qc_uevent(struct elish_cp_mon *cp, bool force);
++
++static DEFINE_MUTEX(g_cp_list_lock);
++static struct elish_cp_mon *g_bq_master;
++static struct elish_cp_mon *g_bq_slave;
++
++static int elish_cp_read_be16(struct i2c_client *client, u8 reg, s16 *out)
++{
++	u8 buf[2];
++	int ret = i2c_smbus_read_i2c_block_data(client, reg, sizeof(buf), buf);
++
++	if (ret < 0)
++		return ret;
++	if (ret != sizeof(buf))
++		return -EIO;
++	*out = (s16)((buf[0] << 8) | buf[1]);
++	return 0;
++}
++
++static int bq2597x_update_bits(struct i2c_client *client, u8 reg, u8 mask, u8 val)
++{
++	int ret = i2c_smbus_read_byte_data(client, reg);
++
++	if (ret < 0)
++		return ret;
++	val = (u8)((ret & ~mask) | (val & mask));
++	return i2c_smbus_write_byte_data(client, reg, val);
++}
++
++static int bq2597x_hw_init_safe(struct elish_cp_mon *cp)
++{
++	int ret;
++
++	/* BAT_OVP = 4550mV ((4550-3500)/10 = 0x69), 使能保护(bit7=0) */
++	ret = i2c_smbus_write_byte_data(cp->client, BQ2597X_REG_BAT_OVP, 0x69);
++	if (ret < 0)
++		return ret;
++	/* BUS_OVP = 12000mV ((12000-6000)/50 = 0x78), 使能保护(bit7=0) */
++	ret = i2c_smbus_write_byte_data(cp->client, BQ2597X_REG_BUS_OVP, 0x78);
++	if (ret < 0)
++		return ret;
++	/* BUS_OCP = 3800mA(master) / 3500mA(slave), 使能保护(bit7=0) */
++	ret = i2c_smbus_write_byte_data(cp->client, BQ2597X_REG_BUS_OCP, cp->cfg->bus_ocp_reg);
++	if (ret < 0)
++		return ret;
++	/* 使能 5s 硬件看门狗 (WD_DIS=0, WD=10b) */
++	ret = bq2597x_update_bits(cp->client, BQ2597X_REG_REG_CTRL, 0x07, 0x02);
++	if (ret < 0)
++		return ret;
++	/* 确保初始关闭直充 CHG_EN=0 */
++	ret = bq2597x_update_bits(cp->client, BQ2597X_REG_CHG_CTRL, BQ2597X_CHG_EN_MASK, 0);
++	if (ret < 0)
++		return ret;
++	/* 开启 ADC 实时采样 VBUS/IBUS/VBAT/TDIE */
++	return bq2597x_update_bits(cp->client, BQ2597X_REG_ADC_CTRL,
++				   BQ2597X_ADC_EN_MASK, BQ2597X_ADC_EN_MASK);
++}
++
++static int bq2597x_set_chg_en(struct elish_cp_mon *cp, bool en)
++{
++	if (!cp || cp->cfg->is_ln8000)
++		return 0;
++	return bq2597x_update_bits(cp->client, BQ2597X_REG_CHG_CTRL,
++				   BQ2597X_CHG_EN_MASK,
++				   en ? BQ2597X_CHG_EN_MASK : 0);
++}
++
++static void bq2597x_kick_wd(struct elish_cp_mon *cp)
++{
++	if (!cp || cp->cfg->is_ln8000)
++		return;
++	/* 重写 WD=5s 刷新硬件看门狗计时器 */
++	bq2597x_update_bits(cp->client, BQ2597X_REG_REG_CTRL, 0x07, 0x02);
++}
++
++static struct power_supply *find_tcpm_psy(void)
++{
++	return power_supply_get_by_name("tcpm-source-psy-c440000.spmi:pmic@2:typec@1500");
++}
++
++static int read_dual_battery_mv_and_temp(int *vbat_mv, int *tbat_decic)
++{
++	struct power_supply *b0 = power_supply_get_by_name("bq27z561-0");
++	struct power_supply *b1 = power_supply_get_by_name("bq27z561-1");
++	union power_supply_propval v0 = {}, v1 = {}, t0 = {}, t1 = {};
++	int vmin = 0, tmax = 250, cnt = 0;
++
++	if (b0) {
++		if (power_supply_get_property(b0, POWER_SUPPLY_PROP_VOLTAGE_NOW, &v0) == 0) {
++			vmin = v0.intval / 1000;
++			cnt++;
++		}
++		if (power_supply_get_property(b0, POWER_SUPPLY_PROP_TEMP, &t0) == 0)
++			tmax = t0.intval;
++		power_supply_put(b0);
++	}
++	if (b1) {
++		if (power_supply_get_property(b1, POWER_SUPPLY_PROP_VOLTAGE_NOW, &v1) == 0) {
++			int mv1 = v1.intval / 1000;
++			vmin = cnt ? max(vmin, mv1) : mv1;
++			cnt++;
++		}
++		if (power_supply_get_property(b1, POWER_SUPPLY_PROP_TEMP, &t1) == 0)
++			tmax = max(tmax, t1.intval);
++		power_supply_put(b1);
++	}
++	if (!cnt)
++		return -ENODEV;
++	*vbat_mv = vmin;
++	*tbat_decic = tmax;
++	return 0;
++}
++
++static void elish_cp_stop_pps(struct elish_cp_mon *master, struct power_supply *tcpm,
++			      const char *reason)
++{
++	union power_supply_propval val = { .intval = 1 };
++
++	bq2597x_set_chg_en(g_bq_slave, false);
++	bq2597x_set_chg_en(master, false);
++	if (master->pps_active && tcpm)
++		power_supply_set_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &val);
++	if (master->cp_active || master->pps_active)
++		dev_info(&master->client->dev, "stopped 67W PPS charge pump (%s)\n", reason);
++	master->cp_active = false;
++	master->pps_active = false;
++	master->req_mv = 0;
++	master->req_ma = 0;
++	master->low_curr_cnt = 0;
++}
++
++static void elish_cp_pps_work(struct work_struct *work)
++{
++	struct elish_cp_mon *cp = container_of(work, struct elish_cp_mon, pps_work.work);
++	struct power_supply *tcpm = find_tcpm_psy();
++	union power_supply_propval online = {}, vmax = {}, cmax = {}, setv = {};
++	int vbat_mv = 0, tbat = 250, target_mv, target_ma, max_ma;
++	s16 ibus_m = 0, ibus_s = 0, tdie_m = 0;
++	int flt_m, flt_s = 0, total_ibus = 0;
++	unsigned long next_ms = ELISH_CP_IDLE_POLL_MS;
++
++	mutex_lock(&cp->lock);
++
++	if (!tcpm)
++		goto out_resched;
++
++	if (!fast_charge_enable) {
++		elish_cp_stop_pps(cp, tcpm, "disabled");
++		goto out_put;
++	}
++
++	if (power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &online) < 0 ||
++	    online.intval == 0) {
++		cp->pps_probed = false;
++		cp->detected_pps_w = 0;
++		cp->mi_pd_auth = false;
++		cp->pps_eagain_cnt = 0;
++		elish_cp_stop_pps(cp, tcpm, "usb offline");
++		elish_emit_qc_uevent(cp, false);
++		goto out_put;
++	}
++
++	if (read_dual_battery_mv_and_temp(&vbat_mv, &tbat) < 0)
++		goto out_put;
++
++	/* 若 tcpm 协商上限变化（如快速拔掉电脑线改插快充头），自动重置 pps_probed；
++	 * 已探测到 67W APDO 后仅在物理拔线(online==0)时清零，避免高电量涓流退回固定档时掉标。
++	 */
++	if (power_supply_get_property(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MAX, &vmax) == 0 &&
++	    power_supply_get_property(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX, &cmax) == 0) {
++		if (vmax.intval != cp->last_vmax_uv || cmax.intval != cp->last_cmax_ua) {
++			cp->last_vmax_uv = vmax.intval;
++			cp->last_cmax_ua = cmax.intval;
++			if (cp->detected_pps_w == 0)
++				cp->pps_probed = false;
++		}
++	}
++
++	/*
++	 * 仅当充电头已协商出 >=9V（或 >=18W）PD 能力时，才探测一次 PPS APDO：
++	 * 电脑 5V USB 口绝不调用 tcpm_pps_activate，避免开机早期干扰 USB-C/ADB。
++	 * 即使当前电量处于高电压涓流区，也探测一次 APDO 能力以触发小米原生快充弹窗；
++	 * 若处于涓流/超温区则立刻切回普通 PD、不开启电荷泵。
++	 */
++	if (!cp->pps_active && !cp->pps_probed) {
++		bool allow_cp = (vbat_mv >= ELISH_CP_VBAT_MIN_MV &&
++				 vbat_mv <= ELISH_CP_VBAT_START_MAX_MV &&
++				 tbat >= ELISH_CP_TBAT_MIN_DECIC &&
++				 tbat <= ELISH_CP_TBAT_MAX_DECIC);
++		int fixed_w = (cp->last_vmax_uv > 0 && cp->last_cmax_ua > 0)
++			      ? (int)div64_u64((u64)cp->last_vmax_uv * (u64)cp->last_cmax_ua,
++					       1000000000000ULL)
++			      : 0;
++
++		if (cp->last_vmax_uv < 9000000 && fixed_w < 18) {
++			/* 5V 阶段可能仍在等待 PD Source_Capabilities，不锁死 pps_probed */
++			elish_emit_qc_uevent(cp, false);
++			goto out_put;
++		}
++
++		cp->pps_probed = true;
++		setv.intval = 2; /* tcpm POWER_SUPPLY_ONLINE PPS mode */
++		{
++			int pps_ret = power_supply_set_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &setv);
++
++			if (pps_ret == 0) {
++				int pps_w = 0;
++
++				if (power_supply_get_property(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MAX, &vmax) == 0 &&
++				    power_supply_get_property(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX, &cmax) == 0 &&
++				    vmax.intval > 0 && cmax.intval > 0) {
++					pps_w = (int)div64_u64((u64)vmax.intval * (u64)cmax.intval,
++							       1000000000000ULL);
++				}
++				cp->detected_pps_w = (pps_w >= 50) ? 67 : (pps_w >= 30 ? pps_w : 33);
++				dev_info(&cp->client->dev,
++					 "PPS APDO detected (%dW, vmax=%duV imax=%duA, allow_cp=%d vbat=%dmV)\n",
++					 cp->detected_pps_w, vmax.intval, cmax.intval, allow_cp, vbat_mv);
++				if (!allow_cp) {
++					/* 涓流/超温区：仅上报快充协议，不开启电荷泵直充 */
++					setv.intval = 1;
++					power_supply_set_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &setv);
++					elish_emit_qc_uevent(cp, true);
++					goto out_put;
++				}
++				cp->pps_active = true;
++				cp->req_mv = clamp((vbat_mv * 2) + 240, ELISH_CP_PPS_MIN_MV, ELISH_CP_PPS_MAX_MV);
++				cp->req_mv = (cp->req_mv / 20) * 20;
++				cp->req_ma = ELISH_CP_PPS_INIT_MA;
++				cp->low_curr_cnt = 0;
++
++				bq2597x_hw_init_safe(cp);
++				if (g_bq_slave)
++					bq2597x_hw_init_safe(g_bq_slave);
++				elish_emit_qc_uevent(cp, true);
++			} else if ((pps_ret == -EAGAIN ||
++				    (cp->mi_pd_auth && pps_ret == -EOPNOTSUPP)) &&
++				   cp->pps_eagain_cnt < 6) {
++				/* 认证后等待 250ms 延迟发出的 Get_Source_Cap 与重协商完成，300ms 后自动重试 */
++				cp->pps_probed = false;
++				cp->pps_eagain_cnt++;
++				next_ms = 300;
++				dev_info(&cp->client->dev,
++					 "PPS probe pending (%d #%d), retrying in 300ms\n",
++					 pps_ret, cp->pps_eagain_cnt);
++				goto out_put;
++			} else {
++				dev_info(&cp->client->dev,
++					 "PPS probe returned %d (fixed vmax=%duV imax=%duA)\n",
++					 pps_ret, cp->last_vmax_uv, cp->last_cmax_ua);
++				elish_emit_qc_uevent(cp, false);
++				goto out_put;
++			}
++		}
++	}
++
++	if (!cp->pps_active)
++		goto out_put;
++
++	if (vbat_mv < ELISH_CP_VBAT_MIN_MV || vbat_mv >= ELISH_CP_VBAT_STOP_MV ||
++	    tbat < ELISH_CP_TBAT_MIN_DECIC || tbat > ELISH_CP_TBAT_MAX_DECIC) {
++		elish_cp_stop_pps(cp, tcpm, "vbat/tbat out of range");
++		goto out_put;
++	}
++
++	/* 检查硬件故障标志与芯片结温 */
++	flt_m = i2c_smbus_read_byte_data(cp->client, BQ2597X_REG_FLT_FLAG);
++	if (g_bq_slave)
++		flt_s = i2c_smbus_read_byte_data(g_bq_slave->client, BQ2597X_REG_FLT_FLAG);
++	elish_cp_read_be16(cp->client, BQ2597X_REG_TDIE_ADC1, &tdie_m);
++	if (flt_m < 0 || (flt_m & 0x7f) || (flt_s > 0 && (flt_s & 0x7f)) ||
++	    (tdie_m * 5) >= ELISH_CP_TDIE_MAX_DECIC) {
++		elish_cp_stop_pps(cp, tcpm, "hw fault or over-temp");
++		goto out_put;
++	}
++
++	/* 查询充电头当前 PPS 上限并计算闭环目标电压与电流 */
++	max_ma = ELISH_CP_PPS_MAX_MA;
++	if (power_supply_get_property(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX, &cmax) == 0 &&
++	    cmax.intval > 0)
++		max_ma = min(max_ma, cmax.intval / 1000);
++	if (tbat >= ELISH_CP_TBAT_COOL_DECIC)
++		max_ma = min(max_ma, ELISH_CP_PPS_WARM_MA);
++
++	target_mv = clamp((vbat_mv * 2) + 260, ELISH_CP_PPS_MIN_MV, ELISH_CP_PPS_MAX_MV);
++	if (power_supply_get_property(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MAX, &vmax) == 0 &&
++	    vmax.intval > 0)
++		target_mv = min(target_mv, vmax.intval / 1000);
++	target_mv = (target_mv / 20) * 20;
++
++	if (cp->req_ma < max_ma)
++		target_ma = min(cp->req_ma + ELISH_CP_PPS_STEP_MA, max_ma);
++	else
++		target_ma = max_ma;
++
++	if (abs(target_mv - cp->req_mv) >= 40 || !cp->cp_active) {
++		setv.intval = target_mv * 1000;
++		if (power_supply_set_property(tcpm, POWER_SUPPLY_PROP_VOLTAGE_NOW, &setv) < 0) {
++			elish_cp_stop_pps(cp, tcpm, "pps set voltage failed");
++			goto out_put;
++		}
++		cp->req_mv = target_mv;
++	}
++	if (target_ma != cp->req_ma || !cp->cp_active) {
++		setv.intval = target_ma * 1000;
++		if (power_supply_set_property(tcpm, POWER_SUPPLY_PROP_CURRENT_NOW, &setv) < 0) {
++			elish_cp_stop_pps(cp, tcpm, "pps set current failed");
++			goto out_put;
++		}
++		cp->req_ma = target_ma;
++	}
++
++	/* 刷新双电荷泵 5s 看门狗并控制主/从并联开启 */
++	bq2597x_kick_wd(cp);
++	if (!cp->cp_active) {
++		if (bq2597x_set_chg_en(cp, true) == 0)
++			cp->cp_active = true;
++	}
++	if (g_bq_slave) {
++		bq2597x_kick_wd(g_bq_slave);
++		bq2597x_set_chg_en(g_bq_slave, cp->cp_active && target_ma >= ELISH_CP_SLAVE_ON_MA);
++	}
++
++	/* 监测实际输入电流，满充尾段电流过低自动退出直充转普通 PD 收尾 */
++	if (elish_cp_read_be16(cp->client, BQ2597X_REG_IBUS_ADC1, &ibus_m) == 0)
++		total_ibus += max_t(int, ibus_m, 0);
++	if (g_bq_slave &&
++	    elish_cp_read_be16(g_bq_slave->client, BQ2597X_REG_IBUS_ADC1, &ibus_s) == 0)
++		total_ibus += max_t(int, ibus_s, 0);
++
++	if (vbat_mv >= 4350 && total_ibus < 700) {
++		if (++cp->low_curr_cnt >= 6) {
++			elish_cp_stop_pps(cp, tcpm, "taper current reached");
++			goto out_put;
++		}
++	} else {
++		cp->low_curr_cnt = 0;
++	}
++
++	next_ms = ELISH_CP_POLL_MS;
++
++out_put:
++	power_supply_put(tcpm);
++out_resched:
++	mutex_unlock(&cp->lock);
++	if (cp->wq)
++		queue_delayed_work(cp->wq, &cp->pps_work, msecs_to_jiffies(next_ms));
++}
++
++static enum power_supply_property elish_cp_props[] = {
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_MODEL_NAME,
++	POWER_SUPPLY_PROP_MANUFACTURER,
++};
++
++static int elish_cp_get_property(struct power_supply *psy,
++				 enum power_supply_property psp,
++				 union power_supply_propval *val)
++{
++	struct elish_cp_mon *cp = power_supply_get_drvdata(psy);
++	s16 raw16;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = 1;
++		return 0;
++
++	case POWER_SUPPLY_PROP_ONLINE:
++		if (cp->cfg->is_ln8000) {
++			ret = i2c_smbus_read_byte_data(cp->client, LN8000_REG_SYS_STS);
++			if (ret < 0)
++				return ret;
++			val->intval = !!(ret & LN8000_SYS_STS_SWITCHING_MASK);
++		} else {
++			ret = i2c_smbus_read_byte_data(cp->client, BQ2597X_REG_CHG_CTRL);
++			if (ret < 0)
++				return ret;
++			val->intval = !!(ret & BQ2597X_CHG_EN_MASK);
++		}
++		return 0;
++
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		if (cp->cfg->is_ln8000) {
++			val->intval = 0;
++			return 0;
++		}
++		ret = elish_cp_read_be16(cp->client, BQ2597X_REG_VBUS_ADC1, &raw16);
++		if (ret < 0)
++			return ret;
++		val->intval = (int)raw16 * 1000;
++		return 0;
++
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		if (cp->cfg->is_ln8000) {
++			val->intval = 0;
++			return 0;
++		}
++		ret = elish_cp_read_be16(cp->client, BQ2597X_REG_IBUS_ADC1, &raw16);
++		if (ret < 0)
++			return ret;
++		val->intval = (int)raw16 * 1000;
++		return 0;
++
++	case POWER_SUPPLY_PROP_TEMP:
++		if (cp->cfg->is_ln8000) {
++			val->intval = 250;
++			return 0;
++		}
++		ret = elish_cp_read_be16(cp->client, BQ2597X_REG_TDIE_ADC1, &raw16);
++		if (ret < 0)
++			return ret;
++		val->intval = (int)raw16 * 5;
++		return 0;
++
++	case POWER_SUPPLY_PROP_MODEL_NAME:
++		val->strval = cp->model_name;
++		return 0;
++
++	case POWER_SUPPLY_PROP_MANUFACTURER:
++		val->strval = cp->cfg->manufacturer;
++		return 0;
++
++	default:
++		return -EINVAL;
++	}
++}
++
++/*
++ * 小米 HyperOS 原生快充协议弹窗接口 (/sys/class/qcom-battery/)：
++ * 原厂 vendor.xiaomi.hardware.micharge@1.0-service 通过读取此目录向
++ * MiuiChargeManager / MiuiChargeController 上报快充协议与瓦数。
++ * 直接根据 tcpm-source-psy 当前协商出的 USB-PD / PPS 能力计算，无论电量是否
++ * 进入涓流区间均可秒级触发原生快充图标与弹窗。
++ */
++struct elish_qc_info {
++	int online;
++	int usb_type;
++	int power_w;
++	int apdo_w;
++	int quick_charge_type;
++	int pd_verifed;
++	int fastchg_mode;
++	const char *real_type;
++};
++
++static void elish_query_qc_info(struct elish_qc_info *info)
++{
++	struct power_supply *tcpm;
++	union power_supply_propval val;
++	int vmax_uv = 0, imax_ua = 0, vnow_uv = 0;
++	int max_w = 0, detected_pps_w = 0;
++	bool pps_active = false;
++
++	memset(info, 0, sizeof(*info));
++	info->real_type = "Unknown";
++
++	mutex_lock(&g_cp_list_lock);
++	if (g_bq_master) {
++		pps_active = g_bq_master->pps_active;
++		detected_pps_w = g_bq_master->detected_pps_w;
++	}
++	mutex_unlock(&g_cp_list_lock);
++
++	tcpm = find_tcpm_psy();
++	if (!tcpm)
++		return;
++
++	if (!power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &val))
++		info->online = val.intval;
++	if (!power_supply_get_property(tcpm, POWER_SUPPLY_PROP_USB_TYPE, &val))
++		info->usb_type = val.intval;
++	if (!power_supply_get_property(tcpm, POWER_SUPPLY_PROP_VOLTAGE_MAX, &val))
++		vmax_uv = val.intval;
++	if (!power_supply_get_property(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX, &val))
++		imax_ua = val.intval;
++	if (!power_supply_get_property(tcpm, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val))
++		vnow_uv = val.intval;
++	power_supply_put(tcpm);
++
++	if (!info->online)
++		return;
++
++	if (vmax_uv <= 0)
++		vmax_uv = vnow_uv;
++	if (vmax_uv > 0 && imax_ua > 0)
++		max_w = (int)div64_u64((u64)vmax_uv * (u64)imax_ua, 1000000000000ULL);
++
++	if (pps_active || detected_pps_w > 0 ||
++	    info->usb_type == POWER_SUPPLY_USB_TYPE_PD_PPS) {
++		int w = max(detected_pps_w, (max_w >= 50) ? 67 : (max_w >= 30 ? max_w : 33));
++
++		info->real_type = "USB_PD";
++		info->power_w = w;
++		info->apdo_w = w;
++		info->pd_verifed = 1;
++		info->fastchg_mode = 1;
++		/* HyperOS: 4=QUICK_CHARGE_SUPER (isStrongSuperCharge, 67W Max 金标/超级岛), 2=FLASH */
++		info->quick_charge_type = (w >= 50) ? 4 : 2;
++	} else if (info->usb_type == POWER_SUPPLY_USB_TYPE_PD &&
++		   (vmax_uv >= 9000000 || max_w >= 18)) {
++		int w = clamp(max_w, 18, 67);
++
++		info->real_type = "USB_PD";
++		info->power_w = w;
++		info->apdo_w = (w >= 27) ? w : 0;
++		info->pd_verifed = 1;
++		info->fastchg_mode = 1;
++		info->quick_charge_type = (w >= 50) ? 4 : (w >= 27 ? 2 : 1);
++	} else {
++		info->real_type = (info->usb_type == POWER_SUPPLY_USB_TYPE_PD)
++				  ? "USB_PD" : "USB";
++	}
++}
++
++static ssize_t quick_charge_type_show(const struct class *cls,
++				      const struct class_attribute *attr,
++				      char *buf)
++{
++	struct elish_qc_info info;
++
++	elish_query_qc_info(&info);
++	return sysfs_emit(buf, "%d\n", info.quick_charge_type);
++}
++static CLASS_ATTR_RO(quick_charge_type);
++
++static ssize_t real_type_show(const struct class *cls,
++			      const struct class_attribute *attr,
++			      char *buf)
++{
++	struct elish_qc_info info;
++
++	elish_query_qc_info(&info);
++	return sysfs_emit(buf, "%s\n", info.real_type);
++}
++static CLASS_ATTR_RO(real_type);
++
++static ssize_t power_max_show(const struct class *cls,
++			      const struct class_attribute *attr,
++			      char *buf)
++{
++	struct elish_qc_info info;
++
++	elish_query_qc_info(&info);
++	return sysfs_emit(buf, "%d\n", info.power_w);
++}
++static CLASS_ATTR_RO(power_max);
++
++static ssize_t apdo_max_show(const struct class *cls,
++			     const struct class_attribute *attr,
++			     char *buf)
++{
++	struct elish_qc_info info;
++
++	elish_query_qc_info(&info);
++	return sysfs_emit(buf, "%d\n", info.apdo_w);
++}
++static CLASS_ATTR_RO(apdo_max);
++
++static ssize_t pd_verifed_show(const struct class *cls,
++			       const struct class_attribute *attr,
++			       char *buf)
++{
++	struct elish_qc_info info;
++
++	elish_query_qc_info(&info);
++	return sysfs_emit(buf, "%d\n", info.pd_verifed);
++}
++static CLASS_ATTR_RO(pd_verifed);
++
++static ssize_t fastchg_mode_show(const struct class *cls,
++				 const struct class_attribute *attr,
++				 char *buf)
++{
++	struct elish_qc_info info;
++
++	elish_query_qc_info(&info);
++	return sysfs_emit(buf, "%d\n", info.fastchg_mode);
++}
++static CLASS_ATTR_RO(fastchg_mode);
++
++static ssize_t authentic_show(const struct class *cls,
++			      const struct class_attribute *attr,
++			      char *buf)
++{
++	return sysfs_emit(buf, "1\n");
++}
++static CLASS_ATTR_RO(authentic);
++
++static ssize_t soc_decimal_show(const struct class *cls,
++				const struct class_attribute *attr,
++				char *buf)
++{
++	return sysfs_emit(buf, "0\n");
++}
++static CLASS_ATTR_RO(soc_decimal);
++
++static ssize_t soc_decimal_rate_show(const struct class *cls,
++				     const struct class_attribute *attr,
++				     char *buf)
++{
++	return sysfs_emit(buf, "10\n");
++}
++static CLASS_ATTR_RO(soc_decimal_rate);
++
++static struct attribute *qcom_battery_attrs[] = {
++	&class_attr_quick_charge_type.attr,
++	&class_attr_real_type.attr,
++	&class_attr_power_max.attr,
++	&class_attr_apdo_max.attr,
++	&class_attr_pd_verifed.attr,
++	&class_attr_fastchg_mode.attr,
++	&class_attr_authentic.attr,
++	&class_attr_soc_decimal.attr,
++	&class_attr_soc_decimal_rate.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(qcom_battery);
++
++static const struct class qcom_battery_class = {
++	.name = "qcom-battery",
++	.class_groups = qcom_battery_groups,
++};
++static bool qcom_battery_registered;
++
++/*
++ * 原厂 micharge@1.0-service 读取瓦数与认证状态时访问 /sys/class/power_supply/usb/
++ * 下的 power_max / apdo_max / pd_authentication / real_type / quick_charge_type。
++ * 此处注册只读辅助节点（online 恒为 0，不干扰 healthd 电源判定）。
++ */
++static ssize_t usb_power_max_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct elish_qc_info info;
++
++	elish_query_qc_info(&info);
++	return sysfs_emit(buf, "%d\n", info.power_w);
++}
++static DEVICE_ATTR(power_max, 0444, usb_power_max_show, NULL);
++
++static ssize_t usb_apdo_max_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct elish_qc_info info;
++
++	elish_query_qc_info(&info);
++	return sysfs_emit(buf, "%d\n", info.apdo_w);
++}
++static DEVICE_ATTR(apdo_max, 0444, usb_apdo_max_show, NULL);
++
++static ssize_t usb_pd_authentication_show(struct device *dev,
++					  struct device_attribute *attr,
++					  char *buf)
++{
++	struct elish_qc_info info;
++
++	elish_query_qc_info(&info);
++	return sysfs_emit(buf, "%d\n", info.pd_verifed);
++}
++
++static ssize_t usb_pd_authentication_store(struct device *dev,
++					   struct device_attribute *attr,
++					   const char *buf, size_t count)
++{
++	struct elish_cp_mon *cp = g_bq_master;
++	int val = 0;
++
++	if (kstrtoint(buf, 10, &val) < 0)
++		return -EINVAL;
++	if (cp) {
++		mutex_lock(&cp->lock);
++		cp->mi_pd_auth = !!val;
++		if (cp->mi_pd_auth) {
++			/* batterysecret 认证通过：重置 pps_probed，350ms 后立刻探测新解锁的 67W APDO */
++			cp->pps_probed = false;
++			cp->pps_eagain_cnt = 0;
++			if (cp->wq)
++				mod_delayed_work(cp->wq, &cp->pps_work, msecs_to_jiffies(350));
++		}
++		mutex_unlock(&cp->lock);
++		dev_info(&cp->client->dev, "batterysecret pd_authentication=%d\n", val);
++	}
++	return count;
++}
++static DEVICE_ATTR(pd_authentication, 0664, usb_pd_authentication_show,
++		   usb_pd_authentication_store);
++
++static ssize_t usb_real_type_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct elish_qc_info info;
++
++	elish_query_qc_info(&info);
++	return sysfs_emit(buf, "%s\n", info.real_type);
++}
++static DEVICE_ATTR(real_type, 0444, usb_real_type_show, NULL);
++
++static ssize_t usb_quick_charge_type_show(struct device *dev,
++					  struct device_attribute *attr,
++					  char *buf)
++{
++	struct elish_qc_info info;
++
++	elish_query_qc_info(&info);
++	return sysfs_emit(buf, "%d\n", info.quick_charge_type);
++}
++static DEVICE_ATTR(quick_charge_type, 0444, usb_quick_charge_type_show, NULL);
++
++static struct attribute *elish_usb_psy_attrs[] = {
++	&dev_attr_power_max.attr,
++	&dev_attr_apdo_max.attr,
++	&dev_attr_pd_authentication.attr,
++	&dev_attr_real_type.attr,
++	&dev_attr_quick_charge_type.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(elish_usb_psy);
++
++static enum power_supply_property elish_usb_psy_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++};
++
++static int elish_usb_psy_get_prop(struct power_supply *psy,
++				  enum power_supply_property psp,
++				  union power_supply_propval *val)
++{
++	if (psp == POWER_SUPPLY_PROP_ONLINE) {
++		struct power_supply *tcpm = find_tcpm_psy();
++		union power_supply_propval on = { .intval = 0 };
++
++		if (tcpm) {
++			power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &on);
++			power_supply_put(tcpm);
++		}
++		val->intval = on.intval ? 1 : 0;
++		return 0;
++	}
++	return -EINVAL;
++}
++
++/*
++ * 向 MiuiBatteryServiceImpl 发送 POWER_SUPPLY_QUICK_CHARGE_TYPE uevent，
++ * 触发系统立即广播 miui.intent.action.ACTION_QUICK_CHARGE_TYPE 显示原生快充弹窗。
++ */
++static void elish_emit_qc_uevent(struct elish_cp_mon *cp, bool force)
++{
++	struct elish_qc_info info;
++	char qc_buf[48];
++	char *envp[5];
++
++	if (!cp || !cp->psy)
++		return;
++
++	elish_query_qc_info(&info);
++	if (!force &&
++	    info.quick_charge_type == cp->last_qc_type &&
++	    info.online == cp->last_qc_online)
++		return;
++
++	cp->last_qc_type = info.quick_charge_type;
++	cp->last_qc_online = info.online;
++
++	snprintf(qc_buf, sizeof(qc_buf), "POWER_SUPPLY_QUICK_CHARGE_TYPE=%d",
++		 info.quick_charge_type);
++	envp[0] = "POWER_SUPPLY_NAME=usb";
++	envp[1] = qc_buf;
++	envp[2] = "POWER_SUPPLY_SOC_DECIMAL=0";
++	envp[3] = "POWER_SUPPLY_SOC_DECIMAL_RATE=10";
++	envp[4] = NULL;
++
++	kobject_uevent_env(&cp->psy->dev.kobj, KOBJ_CHANGE, envp);
++	dev_info(&cp->client->dev,
++		 "qc uevent: online=%d qc_type=%d power=%dW apdo=%dW real=%s\n",
++		 info.online, info.quick_charge_type, info.power_w,
++		 info.apdo_w, info.real_type);
++}
++
++static void elish_cp_qc_notify_work(struct work_struct *work)
++{
++	struct elish_cp_mon *cp = container_of(work, struct elish_cp_mon, qc_notify_work);
++	struct elish_qc_info info;
++
++	elish_query_qc_info(&info);
++	if (!info.online) {
++		mutex_lock(&cp->lock);
++		cp->pps_probed = false;
++		cp->detected_pps_w = 0;
++		cp->mi_pd_auth = false;
++		cp->pps_eagain_cnt = 0;
++		mutex_unlock(&cp->lock);
++	}
++	elish_emit_qc_uevent(cp, false);
++	if (info.online && info.power_w >= 18 && !cp->pps_probed && cp->wq)
++		mod_delayed_work(cp->wq, &cp->pps_work, msecs_to_jiffies(100));
++}
++
++static int elish_cp_psy_cb(struct notifier_block *nb,
++			   unsigned long event, void *data)
++{
++	struct elish_cp_mon *cp = container_of(nb, struct elish_cp_mon, psy_nb);
++	struct power_supply *psy = data;
++
++	if (event == PSY_EVENT_PROP_CHANGED && psy &&
++	    psy->desc && psy->desc->type == POWER_SUPPLY_TYPE_USB && cp->wq)
++		queue_work(cp->wq, &cp->qc_notify_work);
++	return NOTIFY_OK;
++}
++
++static int elish_cp_probe(struct i2c_client *client)
++{
++	const struct elish_cp_chip_cfg *cfg;
++	struct power_supply_config psy_cfg = {};
++	struct elish_cp_mon *cp;
++	int id;
++
++	cfg = of_device_get_match_data(&client->dev);
++	if (!cfg)
++		return -EINVAL;
++
++	if (cfg->is_ln8000) {
++		id = i2c_smbus_read_byte_data(client, LN8000_REG_DEVICE_ID);
++		if (id < 0 || id != LN8000_DEVICE_ID_VAL)
++			return -ENODEV;
++	} else {
++		id = i2c_smbus_read_byte_data(client, BQ2597X_REG_PART_INFO);
++		if (id < 0)
++			return -ENODEV;
++		id &= BQ2597X_PART_ID_MASK;
++		if (id != BQ2597X_PART_ID_BQ25970 &&
++		    id != BQ2597X_PART_ID_SC8551 &&
++		    id != BQ2597X_PART_ID_SC8551A)
++			return -ENODEV;
++	}
++
++	cp = devm_kzalloc(&client->dev, sizeof(*cp), GFP_KERNEL);
++	if (!cp)
++		return -ENOMEM;
++
++	mutex_init(&cp->lock);
++	cp->client = client;
++	cp->cfg = cfg;
++	cp->chip_id = (u8)id;
++	if (cfg->is_ln8000)
++		cp->model_name = "LN8000";
++	else if (id == BQ2597X_PART_ID_SC8551 || id == BQ2597X_PART_ID_SC8551A)
++		cp->model_name = "SC8551";
++	else
++		cp->model_name = "BQ25970";
++
++	if (!cfg->is_ln8000)
++		bq2597x_hw_init_safe(cp);
++
++	cp->psy_desc.name = cfg->psy_name;
++	cp->psy_desc.type = POWER_SUPPLY_TYPE_UNKNOWN;
++	cp->psy_desc.properties = elish_cp_props;
++	cp->psy_desc.num_properties = ARRAY_SIZE(elish_cp_props);
++	cp->psy_desc.get_property = elish_cp_get_property;
++
++	psy_cfg.drv_data = cp;
++	psy_cfg.fwnode = dev_fwnode(&client->dev);
++
++	cp->psy = devm_power_supply_register(&client->dev, &cp->psy_desc, &psy_cfg);
++	if (IS_ERR(cp->psy))
++		return PTR_ERR(cp->psy);
++
++	i2c_set_clientdata(client, cp);
++	INIT_DELAYED_WORK(&cp->pps_work, elish_cp_pps_work);
++	INIT_WORK(&cp->qc_notify_work, elish_cp_qc_notify_work);
++	cp->last_qc_type = -1;
++	cp->last_qc_online = -1;
++
++	mutex_lock(&g_cp_list_lock);
++	if (!cfg->is_ln8000) {
++		if (cfg->is_master)
++			g_bq_master = cp;
++		else
++			g_bq_slave = cp;
++	}
++	mutex_unlock(&g_cp_list_lock);
++
++	if (!cfg->is_ln8000 && cfg->is_master) {
++		if (!qcom_battery_registered) {
++			if (!class_register(&qcom_battery_class))
++				qcom_battery_registered = true;
++		}
++		if (!cp->usb_psy) {
++			struct power_supply_config usb_cfg = {
++				.drv_data = cp,
++				.attr_grp = elish_usb_psy_groups,
++				.no_wakeup_source = true,
++			};
++
++			cp->usb_psy_desc.name = "usb";
++			cp->usb_psy_desc.type = POWER_SUPPLY_TYPE_UNKNOWN;
++			cp->usb_psy_desc.properties = elish_usb_psy_props;
++			cp->usb_psy_desc.num_properties = ARRAY_SIZE(elish_usb_psy_props);
++			cp->usb_psy_desc.get_property = elish_usb_psy_get_prop;
++			cp->usb_psy = devm_power_supply_register(&client->dev,
++								 &cp->usb_psy_desc,
++								 &usb_cfg);
++			if (IS_ERR(cp->usb_psy)) {
++				dev_warn(&client->dev, "failed to register usb psy: %ld\n",
++					 PTR_ERR(cp->usb_psy));
++				cp->usb_psy = NULL;
++			}
++		}
++		cp->wq = alloc_ordered_workqueue("elish_cp_pps", 0);
++		if (cp->wq) {
++			cp->psy_nb.notifier_call = elish_cp_psy_cb;
++			if (!power_supply_reg_notifier(&cp->psy_nb))
++				cp->psy_nb_registered = true;
++			queue_delayed_work(cp->wq, &cp->pps_work, msecs_to_jiffies(3000));
++		}
++	}
++
++	dev_info(&client->dev,
++		 "detected %s (%s) at 0x%02x (id=0x%02x, pps_67w=%d)\n",
++		 cp->model_name, cfg->psy_name, client->addr, cp->chip_id,
++		 (!cfg->is_ln8000 && cfg->is_master && fast_charge_enable));
++	return 0;
++}
++
++static void elish_cp_remove(struct i2c_client *client)
++{
++	struct elish_cp_mon *cp = i2c_get_clientdata(client);
++
++	if (!cp)
++		return;
++	if (!cp->cfg->is_ln8000 && cp->cfg->is_master) {
++		struct power_supply *tcpm = find_tcpm_psy();
++
++		if (cp->psy_nb_registered) {
++			power_supply_unreg_notifier(&cp->psy_nb);
++			cp->psy_nb_registered = false;
++		}
++		cancel_work_sync(&cp->qc_notify_work);
++		cancel_delayed_work_sync(&cp->pps_work);
++		if (cp->wq) {
++			destroy_workqueue(cp->wq);
++			cp->wq = NULL;
++		}
++		mutex_lock(&cp->lock);
++		elish_cp_stop_pps(cp, tcpm, "driver remove");
++		mutex_unlock(&cp->lock);
++		if (tcpm)
++			power_supply_put(tcpm);
++		if (qcom_battery_registered) {
++			class_unregister(&qcom_battery_class);
++			qcom_battery_registered = false;
++		}
++	}
++	mutex_lock(&g_cp_list_lock);
++	if (g_bq_master == cp)
++		g_bq_master = NULL;
++	if (g_bq_slave == cp)
++		g_bq_slave = NULL;
++	mutex_unlock(&g_cp_list_lock);
++}
++
++static const struct elish_cp_chip_cfg bq2597x_master_cfg = {
++	.type = CP_CHIP_BQ2597X_MASTER,
++	.psy_name = "cp-bq2597x-m",
++	.manufacturer = "TI/Southchip",
++	.is_ln8000 = false,
++	.is_master = true,
++	.bus_ocp_reg = 0x38, /* 3800 mA */
++};
++
++static const struct elish_cp_chip_cfg bq2597x_slave_cfg = {
++	.type = CP_CHIP_BQ2597X_SLAVE,
++	.psy_name = "cp-bq2597x-s",
++	.manufacturer = "TI/Southchip",
++	.is_ln8000 = false,
++	.is_master = false,
++	.bus_ocp_reg = 0x32, /* 3500 mA */
++};
++
++static const struct elish_cp_chip_cfg ln8000_master_cfg = {
++	.type = CP_CHIP_LN8000_MASTER,
++	.psy_name = "cp-ln8000-m",
++	.manufacturer = "LionSemi",
++	.is_ln8000 = true,
++	.is_master = true,
++};
++
++static const struct elish_cp_chip_cfg ln8000_slave_cfg = {
++	.type = CP_CHIP_LN8000_SLAVE,
++	.psy_name = "cp-ln8000-s",
++	.manufacturer = "LionSemi",
++	.is_ln8000 = true,
++	.is_master = false,
++};
++
++static const struct of_device_id elish_cp_of_match[] = {
++	{ .compatible = "ti,bq2597x-master", .data = &bq2597x_master_cfg },
++	{ .compatible = "ti,bq2597x-slave", .data = &bq2597x_slave_cfg },
++	{ .compatible = "lionsemi,ln8000-master", .data = &ln8000_master_cfg },
++	{ .compatible = "lionsemi,ln8000-slave", .data = &ln8000_slave_cfg },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, elish_cp_of_match);
++
++static struct i2c_driver elish_cp_driver = {
++	.driver = {
++		.name = "elish-chargepump-mon",
++		.of_match_table = elish_cp_of_match,
++	},
++	.probe = elish_cp_probe,
++	.remove = elish_cp_remove,
++};
++module_i2c_driver(elish_cp_driver);
++
++MODULE_DESCRIPTION("Xiaomi Pad 5 Pro (elish) Dual SC8551/BQ25970 + PPS 67W Charger");
++MODULE_LICENSE("GPL");
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-common.dtsi
+@@ -1112,7 +1112,9 @@
+ 				       PDO_FIXED_DUAL_ROLE |
+ 				       PDO_FIXED_USB_COMM |
+ 				       PDO_FIXED_DATA_SWAP)
+-				       PDO_VAR(5000, 12000, 5000)>;
++				       PDO_FIXED(9000, 3000, 0)
++				       PDO_FIXED(12000, 3000, 0)
++				       PDO_PPS_APDO(3300, 11000, 5000)>;
+ 
+ 		ports {
+ 			#address-cells = <1>;
+@@ -1436,3 +1437,29 @@
+ 		};
+ 	};
+ };
++
++&i2c15 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	/* 67W 双 2:1 电荷泵（同批次混用 BQ25970/SC8551 或 LN8000） */
++	bq25970_master: charger@65 {
++		compatible = "ti,bq2597x-master";
++		reg = <0x65>;
++	};
++
++	bq25970_slave: charger@66 {
++		compatible = "ti,bq2597x-slave";
++		reg = <0x66>;
++	};
++
++	ln8000_master: charger@5b {
++		compatible = "lionsemi,ln8000-master";
++		reg = <0x5b>;
++	};
++
++	ln8000_slave: charger@51 {
++		compatible = "lionsemi,ln8000-slave";
++		reg = <0x51>;
++	};
++};

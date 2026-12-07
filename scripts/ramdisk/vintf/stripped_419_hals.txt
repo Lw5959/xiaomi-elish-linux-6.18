@@ -1,6 +1,5 @@
 android.hardware.soundtrigger
 android.hardware.bluetooth
-android.hardware.bluetooth.audio
 android.hardware.biometrics.fingerprint
 android.hardware.media.omx
 com.qualcomm.qti.bluetooth_audio

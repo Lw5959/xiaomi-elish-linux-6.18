@@ -9,7 +9,7 @@
  *    模式，默认采用保守硬件模拟增益 (Analog PCM Volume = 6/20)，保护扬声器并避免破音。
  *    完整支持原厂 audio_policy_configuration.xml 请求的 PCM_24_BIT_PACKED / PCM_16_BIT /
  *    PCM_8_24_BIT / PCM_32_BIT / PCM_FLOAT 48kHz 立体声流。
- * 3. 录音通路 (VA_CODEC_DMA_TX_0 -> /dev/snd/pcmC0D1c <- VA-Macro DMIC0/DMIC1):
+ * 3. 录音通路 (TX_CODEC_DMA_TX_3 -> /dev/snd/pcmC0D1c <- LPASS TX-Macro <- SoundWire swr2 <- WCD938x AMIC1/AMIC5):
  *    支持 8kHz / 16kHz / 44.1kHz / 48kHz 单声道或立体声 PCM_16_BIT 采集；若底层声卡尚未就绪或采集超时，
  *    自动按真实时钟节拍回填静音帧，确保相机录像与录音应用绝不阻塞或崩溃。
  */

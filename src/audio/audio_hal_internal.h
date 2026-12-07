@@ -73,6 +73,13 @@ typedef enum {
 #define AUDIO_CHANNEL_IN_MONO         0x10u
 #define AUDIO_CHANNEL_IN_STEREO       0x0cu
 
+#define AUDIO_DEVICE_OUT_WIRED_HEADSET    0x4u
+#define AUDIO_DEVICE_OUT_WIRED_HEADPHONE  0x8u
+#define AUDIO_DEVICE_OUT_LINE             0x20000u
+#define AUDIO_DEVICE_OUT_WIRED_MASK       (AUDIO_DEVICE_OUT_WIRED_HEADSET | \
+                                           AUDIO_DEVICE_OUT_WIRED_HEADPHONE | \
+                                           AUDIO_DEVICE_OUT_LINE)
+
 struct hw_module_t;
 struct hw_device_t;
 
@@ -301,6 +308,7 @@ static inline size_t in_frame_size(const elish_stream_in_t *in) {
 
 /* alsa_mixer_pcm.c */
 ELISH_AUDIO_INTERNAL void configure_alsa_mixer(bool want_playback, bool want_capture);
+ELISH_AUDIO_INTERNAL void configure_playback_route(bool use_headphone);
 ELISH_AUDIO_INTERNAL int open_alsa_pcm(const char *devnode, bool is_capture);
 
 /* audio_streams.c */

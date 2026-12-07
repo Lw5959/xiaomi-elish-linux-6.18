@@ -249,13 +249,24 @@ ensure_p2p0() {
   chmod 0666 /dev/fastrpc-* /dev/snd/* /sys/class/leds/*/brightness /sys/class/leds/*/max_brightness 2>/dev/null || true
   setprop ctl.restart vendor.sensors-hal-1-0 2>/dev/null || setprop ctl.start vendor.sensors-hal-1-0 2>/dev/null || true
   logk "restarted vendor.sensors-hal-1-0 with SLPI registry ready"
-  # 等待 ADSP APR 声卡异步注册完成后赋予 /dev/snd/* 读写权限，供 32 位 vendor.audio-hal 使用
+  # 等待 ADSP APR 就绪后触发 lpass_tlmm (33c0000.pinctrl) 与 vamacro (3370000.codec) 绑定，拉起 RX/TX Macro、SoundWire 与 WCD938x 声卡
   swait=0
   while [ $swait -lt 60 ] && [ ! -e /dev/snd/controlC0 ]; do
+    if [ ! -e /sys/devices/platform/soc/33c0000.pinctrl/driver ] &&
+       [ "$(cat /sys/devices/platform/soc/33c0000.pinctrl/waiting_for_supplier 2>/dev/null)" = "0" ]; then
+      echo 33c0000.pinctrl > /sys/bus/platform/drivers/qcom-sm8250-lpass-lpi-pinctrl/bind 2>/dev/null && \
+        logk "bound 33c0000.pinctrl (lpass_tlmm) for WCD938x SoundWire audio" || true
+    fi
+    if [ ! -e /sys/devices/platform/soc/3370000.codec/driver ] &&
+       [ "$(cat /sys/devices/platform/soc/3370000.codec/waiting_for_supplier 2>/dev/null)" = "0" ]; then
+      echo 3370000.codec > /sys/bus/platform/drivers/lpass_va_macro/bind 2>/dev/null && \
+        logk "bound 3370000.codec (vamacro) for RX/TX macro fsgen clock" || true
+    fi
     sleep 0.2
     swait=$((swait + 1))
   done
   chmod 0666 /dev/snd/* /sys/class/leds/*/brightness /sys/class/leds/*/max_brightness 2>/dev/null || true
+  setprop ctl.start micharge-hal-1-0 2>/dev/null || true
 ) &
 
 # 优化主线 Adreno 650 GPU、UFS 与 Kryo 585 CPU schedutil 响应（亮屏保底消除侧滑返回延迟，息屏自动放宽省电）

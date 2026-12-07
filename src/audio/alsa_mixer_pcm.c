@@ -6,7 +6,9 @@
 
 static pthread_mutex_t g_mixer_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_mixer_playback_ready = false;
+static bool g_mixer_headphone_ready = false;
 static bool g_mixer_capture_ready = false;
+static bool g_playback_use_headphone = false;
 
 static int ctl_set_int(int cfd, const char *name, long val) {
     struct snd_ctl_elem_info info;
@@ -75,14 +77,67 @@ static int ctl_set_enum_str(int cfd, const char *name, const char *item_name) {
     return ioctl(cfd, SNDRV_CTL_IOCTL_ELEM_WRITE, &ev);
 }
 
+void configure_playback_route(bool use_headphone) {
+    pthread_mutex_lock(&g_mixer_lock);
+    int cfd = open("/dev/snd/controlC0", O_RDWR | O_CLOEXEC);
+    if (cfd < 0) {
+        pthread_mutex_unlock(&g_mixer_lock);
+        return;
+    }
+
+    if (use_headphone) {
+        ctl_set_int(cfd, "TERT_MI2S_RX Audio Mixer MultiMedia1", 0);
+        int r_fe = ctl_set_int(cfd, "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", 1);
+        if (!g_mixer_headphone_ready) {
+            int r_rx0 = ctl_set_enum_str(cfd, "RX_MACRO RX0 MUX", "AIF1_PB");
+            int r_rx1 = ctl_set_enum_str(cfd, "RX_MACRO RX1 MUX", "AIF1_PB");
+            int r_m0  = ctl_set_enum_str(cfd, "RX INT0_1 MIX1 INP0", "RX0");
+            int r_m1  = ctl_set_enum_str(cfd, "RX INT1_1 MIX1 INP0", "RX1");
+            ctl_set_enum_str(cfd, "RX INT0 DEM MUX", "CLSH_DSM_OUT");
+            ctl_set_enum_str(cfd, "RX INT1 DEM MUX", "CLSH_DSM_OUT");
+            ctl_set_int(cfd, "RX_RX0 Digital Volume", 84); /* 0 dB */
+            ctl_set_int(cfd, "RX_RX1 Digital Volume", 84);
+            int r_hl = ctl_set_int(cfd, "HPHL_RDAC Switch", 1);
+            int r_hr = ctl_set_int(cfd, "HPHR_RDAC Switch", 1);
+            ctl_set_int(cfd, "HPHL Switch", 1);
+            ctl_set_int(cfd, "HPHR Switch", 1);
+            ctl_set_int(cfd, "HPHL Volume", 20);
+            ctl_set_int(cfd, "HPHR Volume", 20);
+            if (r_fe == 0 && r_rx0 == 0 && r_rx1 == 0 && r_m0 == 0 && r_m1 == 0 &&
+                r_hl == 0 && r_hr == 0) {
+                g_mixer_headphone_ready = true;
+                ALOGI("Configured mainline RX-Macro + WCD938x HPHL/HPHR headphone route on MultiMedia1");
+            }
+        }
+    } else {
+        ctl_set_int(cfd, "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", 0);
+        ctl_set_int(cfd, "TERT_MI2S_RX Audio Mixer MultiMedia1", 1);
+    }
+
+    g_playback_use_headphone = use_headphone;
+    close(cfd);
+    pthread_mutex_unlock(&g_mixer_lock);
+}
+
 void configure_alsa_mixer(bool want_playback, bool want_capture) {
     pthread_mutex_lock(&g_mixer_lock);
     if ((!want_playback || g_mixer_playback_ready) &&
         (!want_capture || g_mixer_capture_ready)) {
-        if (want_playback) {
+        if (want_playback || want_capture) {
             int rfd = open("/dev/snd/controlC0", O_RDWR | O_CLOEXEC);
             if (rfd >= 0) {
-                ctl_set_int(rfd, "TERT_MI2S_RX Audio Mixer MultiMedia1", 1);
+                if (want_playback) {
+                    if (g_playback_use_headphone) {
+                        ctl_set_int(rfd, "TERT_MI2S_RX Audio Mixer MultiMedia1", 0);
+                        ctl_set_int(rfd, "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", 1);
+                    } else {
+                        ctl_set_int(rfd, "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1", 0);
+                        ctl_set_int(rfd, "TERT_MI2S_RX Audio Mixer MultiMedia1", 1);
+                    }
+                }
+                if (want_capture) {
+                    ctl_set_int(rfd, "MultiMedia2 Mixer TX_CODEC_DMA_TX_3", 1);
+                }
                 close(rfd);
             }
         }
@@ -123,18 +178,37 @@ void configure_alsa_mixer(bool want_playback, bool want_capture) {
     }
 
     if (want_capture && !g_mixer_capture_ready) {
-        int r1 = ctl_set_int(cfd, "MultiMedia2 Mixer VA_CODEC_DMA_TX_0", 1);
-        ctl_set_int(cfd, "VA_AIF1_CAP Mixer DEC0", 1);
-        ctl_set_int(cfd, "VA_AIF1_CAP Mixer DEC1", 1);
-        ctl_set_enum_str(cfd, "VA DEC0 MUX", "VA_DMIC");
-        ctl_set_enum_str(cfd, "VA DEC1 MUX", "VA_DMIC");
-        ctl_set_enum_str(cfd, "VA DMIC MUX0", "DMIC0");
-        ctl_set_enum_str(cfd, "VA DMIC MUX1", "DMIC1");
-        ctl_set_int(cfd, "VA_DEC0 Volume", 84);
-        ctl_set_int(cfd, "VA_DEC1 Volume", 84);
-        if (r1 == 0) {
+        /*
+         * 小米平板 5 Pro (elish) 物理麦克风接在 WCD938x 模拟通道 (AMIC1/ADC1 + AMIC5/ADC4)
+         * 经 SoundWire swr2 -> LPASS TX-Macro -> TX_CODEC_DMA_TX_3 -> MultiMedia2。
+         */
+        int r_fe   = ctl_set_int(cfd, "MultiMedia2 Mixer TX_CODEC_DMA_TX_3", 1);
+        int r_cap0 = ctl_set_int(cfd, "TX_AIF1_CAP Mixer DEC0", 1);
+        int r_cap1 = ctl_set_int(cfd, "TX_AIF1_CAP Mixer DEC1", 1);
+        int r_dec0 = ctl_set_enum_str(cfd, "TX DEC0 MUX", "SWR_MIC");
+        int r_dec1 = ctl_set_enum_str(cfd, "TX DEC1 MUX", "SWR_MIC");
+        int r_sm0  = ctl_set_enum_str(cfd, "TX SMIC MUX0", "ADC0");
+        int r_sm1  = ctl_set_enum_str(cfd, "TX SMIC MUX1", "ADC3");
+        ctl_set_int(cfd, "TX_DEC0 Volume", 84); /* 0 dB (-84..+40 dB) */
+        ctl_set_int(cfd, "TX_DEC1 Volume", 84);
+
+        int r_mux4 = ctl_set_enum_str(cfd, "ADC4 MUX", "INP5");
+        int r_mix1 = ctl_set_int(cfd, "ADC1_MIXER Switch", 1);
+        int r_mix4 = ctl_set_int(cfd, "ADC4_MIXER Switch", 1);
+        ctl_set_int(cfd, "ADC1 Switch", 1);
+        ctl_set_int(cfd, "ADC4 Switch", 1);
+        ctl_set_int(cfd, "ADC1 Volume", 12); /* 0..20 */
+        ctl_set_int(cfd, "ADC4 Volume", 12);
+
+        if (r_fe == 0 && r_cap0 == 0 && r_cap1 == 0 &&
+            r_dec0 == 0 && r_dec1 == 0 && r_sm0 == 0 && r_sm1 == 0 &&
+            r_mux4 == 0 && r_mix1 == 0 && r_mix4 == 0) {
             g_mixer_capture_ready = true;
-            ALOGI("Configured mainline VA-Macro DMIC0/1 capture route on MultiMedia2");
+            ALOGI("Configured mainline TX-Macro + WCD938x AMIC1/AMIC5 capture route on MultiMedia2");
+        } else {
+            ALOGW("Capture mixer incomplete: fe=%d tx=(%d,%d,%d,%d,%d,%d) wcd=(%d,%d,%d)",
+                  r_fe, r_cap0, r_cap1, r_dec0, r_dec1, r_sm0, r_sm1,
+                  r_mux4, r_mix1, r_mix4);
         }
     }
 

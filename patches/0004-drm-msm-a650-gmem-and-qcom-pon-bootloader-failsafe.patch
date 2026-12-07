@@ -47,16 +47,69 @@
  		else if (curr > 0)
  			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
  		else if (curr < 0)
-@@ -1962,6 +1967,7 @@
+@@ -1962,6 +1967,10 @@
  			container_of(work, struct bq27xxx_device_info,
  				     work.work);
  
-+	atomic_set(&bq27xxx_ext_online, power_supply_is_system_supplied() > 0 ? 1 : 0);
++	int online = power_supply_is_system_supplied() > 0 ? 1 : 0;
++
++	if (atomic_xchg(&bq27xxx_ext_online, online) != online)
++		power_supply_changed(di->bat);
  	bq27xxx_battery_update(di);
  }
  
-@@ -2267,6 +2273,9 @@
+@@ -2225,9 +2234,45 @@
++static void bq27xxx_psy_notify_work_fn(struct work_struct *work)
++{
++	struct bq27xxx_device_info *di;
++	int online = power_supply_is_system_supplied() > 0 ? 1 : 0;
++
++	(void)work;
++	if (atomic_xchg(&bq27xxx_ext_online, online) == online)
++		return;
++	mutex_lock(&bq27xxx_list_lock);
++	list_for_each_entry(di, &bq27xxx_battery_devices, list) {
++		power_supply_changed(di->bat);
++		mod_delayed_work(system_percpu_wq, &di->work, HZ / 10);
++	}
++	mutex_unlock(&bq27xxx_list_lock);
++}
++static DECLARE_WORK(bq27xxx_psy_notify_work, bq27xxx_psy_notify_work_fn);
++
++static int bq27xxx_psy_nb_cb(struct notifier_block *nb,
++			     unsigned long event, void *data)
++{
++	struct power_supply *psy = data;
++
++	(void)nb;
++	if (event == PSY_EVENT_PROP_CHANGED && psy &&
++	    psy->desc && psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
++		schedule_work(&bq27xxx_psy_notify_work);
++	return NOTIFY_OK;
++}
++static struct notifier_block bq27xxx_psy_nb = { .notifier_call = bq27xxx_psy_nb_cb };
++static bool bq27xxx_psy_nb_reg;
++
+ static void bq27xxx_external_power_changed(struct power_supply *psy)
+ {
+ 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
++	int online = power_supply_is_system_supplied() > 0 ? 1 : 0;
+ 
+-	/* After charger plug in/out wait 0.5s for things to stabilize */
+-	mod_delayed_work(system_percpu_wq, &di->work, HZ / 2);
++	/* 插拔充电器瞬间立即刷新在线状态并主动上报，不等电量计内部标志翻转 */
++	if (atomic_xchg(&bq27xxx_ext_online, online) != online)
++		power_supply_changed(psy);
++
++	/* 100ms 后再拉一次 I2C 刷新电流/电压 */
++	mod_delayed_work(system_percpu_wq, &di->work, HZ / 10);
+ }
+ 
+ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
+@@ -2267,6 +2315,11 @@
  	list_add(&di->list, &bq27xxx_battery_devices);
++	if (!bq27xxx_psy_nb_reg && !power_supply_reg_notifier(&bq27xxx_psy_nb))
++		bq27xxx_psy_nb_reg = true;
  	mutex_unlock(&bq27xxx_list_lock);
  
 +	if (poll_interval > 0)
@@ -153,23 +206,106 @@
  	platform_set_drvdata(pdev, pon);
 --- a/drivers/usb/gadget/configfs.c
 +++ b/drivers/usb/gadget/configfs.c
-@@ -2093,17 +2093,101 @@
+@@ -1868,6 +1868,8 @@
+ 	return 0;
+ }
+ 
++static void android_usb_notify_state(int state);
++
+ static int configfs_composite_setup(struct usb_gadget *gadget,
+ 		const struct usb_ctrlrequest *ctrl)
+ {
+@@ -1878,6 +1880,10 @@
+ 	}
+ 
+ 	ret = composite_setup(gadget, ctrl);
++	if (ret >= 0 &&
++	    (ctrl->bRequestType & USB_TYPE_MASK) == USB_TYPE_STANDARD &&
++	    ctrl->bRequest == USB_REQ_SET_CONFIGURATION)
++		android_usb_notify_state(le16_to_cpu(ctrl->wValue) ? 2 : 1);
+ 	spin_unlock_irqrestore(&gi->spinlock, flags);
+ 	return ret;
+ }
+@@ -1899,6 +1905,7 @@
+ 	}
+ 
+ 	composite_disconnect(gadget);
++	android_usb_notify_state(0);
+ 	spin_unlock_irqrestore(&gi->spinlock, flags);
+ }
+ 
+@@ -2093,17 +2100,164 @@
  
 +/*
 + * Android 17 UsbService/UsbDeviceManager 兼容接口：
 + * 主线内核仅提供 ConfigFS，缺少树外 /sys/class/android_usb/android0 会导致
-+ * UsbService 跳过初始化 mDeviceManager 并在打开开发者选项或 USB 设置时抛出异常。
-+ * 此处提供最小状态与功能属性，满足框架状态查询且不干扰 ConfigFS 绑定。
++ * UsbService 跳过初始化或状态卡死。此处追踪真实 UDC 配置/断开事件，并监听
++ * power_supply 掉电事件（弥补 dwc3 拔线未上报 disconnect），异步发送
++ * USB_STATE uevent，确保拔线瞬间消除“USB 调试已连接/USB 充电”通知。
 + */
++#include <linux/power_supply.h>
 +static struct class *android_usb_class;
 +static struct device *android_usb_dev;
++static atomic_t android_usb_state = ATOMIC_INIT(0); /* 0=DISCONNECTED, 1=CONNECTED, 2=CONFIGURED */
++
++static void android_usb_uevent_work_fn(struct work_struct *work)
++{
++	int st = atomic_read(&android_usb_state);
++	char *envp[2];
++
++	(void)work;
++	if (!android_usb_dev)
++		return;
++	envp[0] = (st == 2) ? "USB_STATE=CONFIGURED" :
++		  (st == 1) ? "USB_STATE=CONNECTED" :
++			      "USB_STATE=DISCONNECTED";
++	envp[1] = NULL;
++	kobject_uevent_env(&android_usb_dev->kobj, KOBJ_CHANGE, envp);
++}
++static DECLARE_WORK(android_usb_uevent_work, android_usb_uevent_work_fn);
++
++static void android_usb_notify_state(int state)
++{
++	if (atomic_xchg(&android_usb_state, state) != state)
++		schedule_work(&android_usb_uevent_work);
++}
++
++static void android_usb_psy_work_fn(struct work_struct *work)
++{
++	(void)work;
++	if (power_supply_is_system_supplied() <= 0)
++		android_usb_notify_state(0);
++}
++static DECLARE_WORK(android_usb_psy_work, android_usb_psy_work_fn);
++
++static int android_usb_psy_cb(struct notifier_block *nb,
++			      unsigned long event, void *data)
++{
++	struct power_supply *psy = data;
++
++	(void)nb;
++	if (event == PSY_EVENT_PROP_CHANGED &&
++	    atomic_read(&android_usb_state) != 0 &&
++	    psy && psy->desc && psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
++		schedule_work(&android_usb_psy_work);
++	return NOTIFY_OK;
++}
++
++static struct notifier_block android_usb_psy_nb = {
++	.notifier_call = android_usb_psy_cb,
++};
++static bool android_usb_psy_nb_reg;
 +
 +static ssize_t state_show(struct device *dev, struct device_attribute *attr,
 +			  char *buf)
 +{
++	int st = atomic_read(&android_usb_state);
++
 +	(void)dev;
 +	(void)attr;
-+	return sysfs_emit(buf, "CONFIGURED\n");
++	return sysfs_emit(buf, "%s\n",
++			  (st == 2) ? "CONFIGURED" :
++			  (st == 1) ? "CONNECTED" : "DISCONNECTED");
 +}
 +static DEVICE_ATTR_RO(state);
 +
@@ -239,12 +375,20 @@
 +	} else {
 +		android_usb_class = NULL;
 +	}
++	if (!power_supply_reg_notifier(&android_usb_psy_nb))
++		android_usb_psy_nb_reg = true;
 +	return 0;
  }
  module_init(gadget_cfs_init);
  
  static void __exit gadget_cfs_exit(void)
  {
++	if (android_usb_psy_nb_reg) {
++		power_supply_unreg_notifier(&android_usb_psy_nb);
++		android_usb_psy_nb_reg = false;
++	}
++	cancel_work_sync(&android_usb_psy_work);
++	cancel_work_sync(&android_usb_uevent_work);
 +	if (android_usb_dev) {
 +		device_unregister(android_usb_dev);
 +		android_usb_dev = NULL;

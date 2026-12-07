@@ -69,7 +69,36 @@
  			wakeup-source;
  		};
  	};
-@@ -572,6 +583,160 @@
+@@ -178,6 +189,28 @@
+ 		regulator-always-on;
+ 		vin-supply = <&vph_pwr>;
+ 	};
++
++	wcd938x: audio-codec {
++		compatible = "qcom,wcd9380-codec";
++		reset-gpios = <&tlmm 32 GPIO_ACTIVE_LOW>;
++
++		vdd-buck-supply = <&vreg_s4a_1p8>;
++		vdd-rxtx-supply = <&vreg_s4a_1p8>;
++		vdd-io-supply = <&vreg_s4a_1p8>;
++		vdd-mic-bias-supply = <&vreg_bob>;
++
++		qcom,micbias1-microvolt = <2750000>;
++		qcom,micbias2-microvolt = <2750000>;
++		qcom,micbias3-microvolt = <2750000>;
++		qcom,micbias4-microvolt = <2750000>;
++		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
++		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
++		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
++		qcom,rx-device = <&wcd_rx>;
++		qcom,tx-device = <&wcd_tx>;
++
++		#sound-dai-cells = <1>;
++	};
+ 
+ 	reserved-memory {
+ 		xbl_aop_mem: xbl-aop@80600000 {
+@@ -572,6 +605,160 @@
  	};
  };
  
@@ -230,7 +259,7 @@
  &i2c11 {
  	clock-frequency = <400000>;
  	status = "okay";
-@@ -618,6 +783,12 @@
+@@ -618,6 +805,12 @@
  };
  
  &cci0_i2c0 {
@@ -251,7 +280,7 @@
  
  		orientation = <1>;
  		rotation = <90>;
-@@ -884,6 +1056,19 @@
+@@ -884,6 +1078,19 @@
  	};
  };
  
@@ -271,10 +300,38 @@
  &pm8150b_typec {
  	vdd-pdphy-supply = <&vreg_l2a_3p1>;
  	status = "okay";
-@@ -1118,3 +1303,78 @@
+@@ -1118,3 +1325,144 @@
  	firmware-name = "qcom/sm8250/xiaomi/elish/venus.mbn";
  	status = "okay";
  };
++
++&rxmacro {
++	status = "okay";
++};
++
++&txmacro {
++	status = "okay";
++};
++
++&swr1 {
++	status = "okay";
++
++	wcd_rx: wcd9380-rx@0,4 {
++		compatible = "sdw20217010d00";
++		reg = <0 4>;
++		qcom,rx-port-mapping = <1 2 3 4 5>;
++	};
++};
++
++&swr2 {
++	status = "okay";
++
++	wcd_tx: wcd9380-tx@0,3 {
++		compatible = "sdw20217010d00";
++		reg = <0 3>;
++		qcom,tx-port-mapping = <2 3 4 5>;
++	};
++};
 +
 +&tert_mi2s_active {
 +	sck-pins {
@@ -319,6 +376,18 @@
 +	model = "Xiaomi-Pad-5-Pro";
 +	pinctrl-names = "default";
 +	pinctrl-0 = <&tert_mi2s_active>;
++	audio-routing =
++		"IN1_HPHL", "HPHL_OUT",
++		"IN2_HPHR", "HPHR_OUT",
++		"AMIC1", "MIC BIAS1",
++		"AMIC2", "MIC BIAS2",
++		"AMIC3", "MIC BIAS4",
++		"AMIC4", "MIC BIAS4",
++		"AMIC5", "MIC BIAS3",
++		"TX SWR_ADC0", "ADC1_OUTPUT",
++		"TX SWR_ADC1", "ADC2_OUTPUT",
++		"TX SWR_ADC2", "ADC3_OUTPUT",
++		"TX SWR_ADC3", "ADC4_OUTPUT";
 +
 +	mm1-dai-link {
 +		link-name = "MultiMedia1";
@@ -347,6 +416,32 @@
 +				    <&spk_trl 0>, <&spk_tll 0>,
 +				    <&spk_brh 0>, <&spk_blh 0>,
 +				    <&spk_brl 0>, <&spk_bll 0>;
++		};
++	};
++
++	wcd-playback-dai-link {
++		link-name = "WCD Playback";
++		cpu {
++			sound-dai = <&q6afedai RX_CODEC_DMA_RX_0>;
++		};
++		platform {
++			sound-dai = <&q6routing>;
++		};
++		codec {
++			sound-dai = <&wcd938x 0>, <&swr1 0>, <&rxmacro 0>;
++		};
++	};
++
++	wcd-capture-dai-link {
++		link-name = "WCD Capture";
++		cpu {
++			sound-dai = <&q6afedai TX_CODEC_DMA_TX_3>;
++		};
++		platform {
++			sound-dai = <&q6routing>;
++		};
++		codec {
++			sound-dai = <&wcd938x 1>, <&swr2 0>, <&txmacro 0>;
 +		};
 +	};
 +};

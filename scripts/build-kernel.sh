@@ -47,7 +47,7 @@ fi
 cd \"\${SRC}\"
 
 echo '==> 检查并幂等应用 elish ${KERNEL_VER} 内核补丁...'
-for pf in /host-patches/0001-*.patch /host-patches/0003-*.patch /host-patches/0004-*.patch /host-patches/0005-*.patch /host-patches/0006-*.patch /host-patches/0007-*.patch /host-patches/0008-*.patch; do
+for pf in /host-patches/0001-*.patch /host-patches/0003-*.patch /host-patches/0004-*.patch /host-patches/0005-*.patch /host-patches/0006-*.patch /host-patches/0007-*.patch /host-patches/0008-*.patch /host-patches/0009-*.patch /host-patches/0010-*.patch /host-patches/0011-*.patch; do
   if [ -f \"\${pf}\" ]; then
     stamp=\".applied_\$(basename \"\${pf}\")\"
     if [ -f \"\${stamp}\" ] || patch -p1 -R --dry-run -s < \"\${pf}\" >/dev/null 2>&1; then
