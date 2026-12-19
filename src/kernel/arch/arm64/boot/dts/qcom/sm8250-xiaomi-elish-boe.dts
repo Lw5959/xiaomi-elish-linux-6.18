@@ -11,6 +11,7 @@
 #include "sm8250-xiaomi-elish-hall.dtsi"
 #include "sm8250-xiaomi-elish-refgen.dtsi"
 #include "sm8250-xiaomi-elish-touch.dtsi"
+#include "sm8250-xiaomi-elish-keyboard.dtsi"
 
 / {
 	model = "Xiaomi Mi Pad 5 Pro (BOE)";
