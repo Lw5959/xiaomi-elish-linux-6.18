@@ -328,6 +328,13 @@ info_retry:
 
 #define NVT_POINTS 65
 #define NVT_PEN 14
+/*
+ * K81A's WGP pen reports at 8x the finger coordinate scale, like the
+ * upstream wgp-stylus path. Clamping at 2x-1 collapses most of the panel
+ * onto the bottom-right corner (and the gesture bar after rotation).
+ */
+#define NVT_PEN_MAX_X (TOUCH_DEFAULT_MAX_WIDTH * 8 - 1)
+#define NVT_PEN_MAX_Y (TOUCH_DEFAULT_MAX_HEIGHT * 8 - 1)
 
 static void nvt_pen(const u8 *pen)
 {
@@ -341,8 +348,8 @@ static void nvt_pen(const u8 *pen)
 	pressure = present ? get_unaligned_be16(pen + 5) : 0;
 	distance = present ? get_unaligned_be16(pen + 9) : 0;
 	if (present) {
-		input_report_abs(input, ABS_X, min_t(u16, get_unaligned_be16(pen + 1), 3199));
-		input_report_abs(input, ABS_Y, min_t(u16, get_unaligned_be16(pen + 3), 5119));
+		input_report_abs(input, ABS_X, min_t(u16, get_unaligned_be16(pen + 1), NVT_PEN_MAX_X));
+		input_report_abs(input, ABS_Y, min_t(u16, get_unaligned_be16(pen + 3), NVT_PEN_MAX_Y));
 	}
 	input_report_abs(input, ABS_PRESSURE, pressure);
 	input_report_abs(input, ABS_DISTANCE, distance);
@@ -565,16 +572,26 @@ static int nvt_register_inputs(struct device *dev)
 	input->name = NVT_PEN_NAME;
 	input->phys = "input/pen";
 	input->id.bustype = BUS_SPI;
+	/*
+	 * Identify the WGP pen as Xiaomi Smart Pen (M80P) for Android.
+	 * The framework's InputDevice.isXiaomiStylus() and Xiaomi's
+	 * KeyBoardAndStylusSettingsActivity key stylus UI/features off
+	 * vendor/product 0x0022:0x4d80 (decimal 34:19840).
+	 */
+	input->id.vendor = 0x0022;
+	input->id.product = 0x4d80;
+	dev_info(dev, "WGP pen registered as Xiaomi Smart Pen %04x:%04x\n",
+		 input->id.vendor, input->id.product);
 	__set_bit(INPUT_PROP_DIRECT, input->propbit);
 	input_set_capability(input, EV_KEY, BTN_TOOL_PEN);
 	input_set_capability(input, EV_KEY, BTN_TOUCH);
 	input_set_capability(input, EV_KEY, BTN_STYLUS);
 	input_set_capability(input, EV_KEY, BTN_STYLUS2);
-	/* K81A 的 WGP 笔坐标精度为手指坐标的两倍。 */
-	input_set_abs_params(input, ABS_X, 0, 3199, 0, 0);
-	input_set_abs_params(input, ABS_Y, 0, 5119, 0, 0);
-	input_abs_set_res(input, ABS_X, 3199 / 148);
-	input_abs_set_res(input, ABS_Y, 5119 / 237);
+	/* K81A's WGP pen uses 8x the finger coordinate range. */
+	input_set_abs_params(input, ABS_X, 0, NVT_PEN_MAX_X, 0, 0);
+	input_set_abs_params(input, ABS_Y, 0, NVT_PEN_MAX_Y, 0, 0);
+	input_abs_set_res(input, ABS_X, NVT_PEN_MAX_X / 148);
+	input_abs_set_res(input, ABS_Y, NVT_PEN_MAX_Y / 237);
 	input_set_abs_params(input, ABS_PRESSURE, 0, 4095, 0, 0);
 	input_set_abs_params(input, ABS_DISTANCE, 0, 1, 0, 0);
 	input_set_abs_params(input, ABS_TILT_X, -60, 60, 0, 0);
