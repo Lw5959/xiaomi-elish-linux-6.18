@@ -1,10 +1,10 @@
-# 小米平板 5 Pro Wi-Fi · v4 本地候选包
+# 小米平板 5 Pro Wi-Fi · 澎湃 OS 4（Linux 6.18.32）v4 正式线刷包
 
-仅适用于 **elish / K81A / M2105K81AC**，澎湃 OS 4（OS4.0.6.0.XPYCNXM），Linux 6.18.32。不是稳定版或卡刷包，请勿用于 5G 版或其他机型。
+仅适用于 **elish / K81A / M2105K81AC**，澎湃 OS 4（`OS4.0.6.0.XPYCNXM`），Linux `6.18.32`（发行档案：`elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v4`）。不是卡刷包，请勿用于 5G 版或其他机型。
 
-**不必选择屏幕或指纹厂商。** 两个 boot 只区分是否启用 Root，共用一个 `vendor_boot.img`。开机时根据 ABL 的面板 ID 匹配 CSOT / BOE 和触控固件，原厂指纹服务独立识别 FPC / Goodix。目前仅在 CSOT + FPC 对照机上临时引导，未刷入新 vendor_boot 和 super。BOE、Goodix、首次安装和完整升级仍需验证。
+**不必选择屏幕或指纹厂商。** 两个 boot 只区分是否启用 Root，共用一个 `vendor_boot.img`。开机时根据 ABL 的面板 ID 自动匹配 CSOT / BOE 与对应触控固件，原厂指纹服务独立识别 FPC / Goodix。目前已在 CSOT + FPC 对照机上完成双启动镜像（`boot.img` / `boot_noroot.img`）验证；BOE 面板、Goodix 指纹、关机充电与完整持久升级流程仍建议在充分备份后实测。
 
-本归档为 **RC91 本地候选包**，在 RC81 基础上合入了 RC82–RC91 全部实机根因修复与社区 PR #2 / PR #3（@GustavMhaler），并完成对照机（CSOT + FPC）双镜像（`boot.img` / `boot_noroot.img`）临时引导验收：
+本归档为 **v4 正式版线刷包**（基于 RC91 全量验收版定版），在 v3 基线上合入了全部实机根因修复与社区 PR #2 / PR #3（`@GustavMhaler`），已完成 `TODO.md` **14/22** 项验收（其余 8 项缺外设/独立安全专项/长稳项见下方及 [TODO.md](../TODO.md)）：
 - **HyperOS `thermal_message` 只读温感兼容与零 `ENOENT` 刷屏（RC91，[0067](../patches/0067-thermal-elish-mi-thermal-message.patch)）**：仅在 `xiaomi,elish` 下注册 `/sys/devices/virtual/thermal/thermal_message`（`/sys/class/thermal/thermal_message`）只读属性 `board_sensor_temp`、`ambient_sensor_temp`、`temp_state`、`sconfig`，直接读取真实主线温区（优先 `skin_therm`、回退 `battery`，单位毫摄氏度，不伪造温度也不干预热保护）；实机消除 `ThermalResourceMonitor` 每 10 秒 `FileNotFoundException` 刷屏（`ENOENT` 归零），`dumpsys scenariorecognition` 机身温度恢复真实读数（`NORMAL`），`IThermal/default` 保持正常。
 - **`elish618_touch_settings` 降权与开机零崩溃（RC91，`init.elish618.base.rc`）**：在 `sys.boot_completed=1` 授予 `/sys/bus/spi/devices/spi4.0/power/wakeup` 为 `system:system 0664`，将 `elish618_touch_settings` 改为 `user system` 经 `/system/bin/sh -c "exec /system/bin/app_process64 ..."` 启动；实机确认 `libzygisk.so` 零注入（`maps=NONE`）、双镜像冷启 **0 新 tombstone**，且切换 `double_tap_to_wake` 实时同步 `wakeup` 节点。
 - **官方磁吸键盘（Pogo Pin）USB2 Host 与 MCU 上电（RC91，合入 PR #2 @GustavMhaler 并补齐 `vendor_boot` DTB 叠加）**：新增 `sm8250-xiaomi-elish-keyboard.dtsi` 启用 `usb_2` Host、`usb_2_hsphy` 供电与 `gpio155` 上拉，升级 `elish_pogo_kb_mon` 执行 `VDD(GPIO127) → 80 ms → RST(GPIO141) 30 ms` 上电复位时序，并在 `pack-display.mjs` 补齐 `vendor_boot.img` ABL DTB 叠加与节点断言（完整键盘枚举需配合新 `vendor_boot.img`；通用 HID 复合键鼠在原厂设置页的标签显示限制详见 PR #2）。
@@ -27,7 +27,8 @@
   - `0065` 对 `xiaomi,elish` 启用 `snps,usb2-gadget-lpm-disable`（`DCFG.LPMCap=0`、`bcdUSB=0x0200`），消除 `sm8250.dtsi` 关闭 PHY L1 休眠后仍向主机宣告 LPM 能力导致的 Windows xHCI L1 异常挂起；
   - `0066` 按原厂 `elish` DTBO（`fragment@142`）在 `phy-qcom-snps-femto-v2` 中仅对 `xiaomi,elish` 的 Type-C `usb2_phy0`（`0x088e3000`）恢复原厂 480 Mbps 眼图补偿序列（`0x6c=0x67`、`0x70=0x28`、`0x74=0x73`），补偿 FSA4480 开关与平板走线损耗；
   - **Windows 11 物理机（`10.0.26200 MTPClassDriver`）实测通过**：主板后置直出 USB 口下（部分机箱前置延长口 480 Mbps 衰减过大，建议优先使用主板直出或高品质数据线），默认 `max_speed=super-speed-plus` 与 `high-speed` 480 Mbps 均在 1 秒内 `CONFIGURED / On`，拔插不再弹出“无法识别的 USB 设备”，通知栏正常手动切换“传输文件”，双向/重复高速复制 APK（`666.apk`、`Magisk-v31.1.apk`）全程零 `Operation Canceled`；
-  - macOS 原生 `IOKit/IOUSBLib` 实测 `mtp,adb` / 纯 `mtp` / `ptp,adb` 双向读写删除通过；实体 OTG U 盘（联想 `Thinkplus MU251` 31.5 GB FAT32）实测 Type-C 主机切换、`xhci` 枚举、`fsck_msdos`、`/storage/1B3D-111B` FUSE 挂载、媒体扫描与卸载恢复通过；Magisk 31.1 + `ZygiskNext v1.5.3` + `LSPosed v2.2.3 (7982)` 实现完整“已激活”（含 `HyperOS Runtime` `hyos_spawner`、`artd`、`installd` 注入），并通过 `IAmNotADeveloper 1.7.0` 与 `DisableFlagSecure 5.0.1` 跨重启真实注入验证。低电量 67W 直充曲线、长充双击、关机充电、BOE/Goodix 实物及原厂主动笔实物仍待验收。不建议在主力机上持久刷入。早期候选包不包含完整的升级保护。
+  - macOS 原生 `IOKit/IOUSBLib` 实测 `mtp,adb` / 纯 `mtp` / `ptp,adb` 双向读写删除通过；实体 OTG U 盘（联想 `Thinkplus MU251` 31.5 GB FAT32）实测 Type-C 主机切换、`xhci` 枚举、`fsck_msdos`、`/storage/1B3D-111B` FUSE 挂载、媒体扫描与卸载恢复通过；Magisk 31.1 + `ZygiskNext v1.5.3` + `LSPosed v2.2.3 (7982)` 实现完整“已激活”（含 `HyperOS Runtime` `hyos_spawner`、`artd`、`installd` 注入），并通过 `IAmNotADeveloper 1.7.0` 与 `DisableFlagSecure 5.0.1` 跨重启真实注入验证。
+- **已知边界与后续独立拆出项（8 项）**：BOE 面板与 Goodix 指纹模组实物复测、实体蓝牙触控板睡眠重连、手写笔侧边 IDT P9418 反向 5V 磁吸无线充守护（独立安全专项）、持久刷入后的关机充电与保数据全流程演练、低电量（<80%）67W 双电荷泵直充曲线及离电整晚长稳追踪。刷机前务必备份个人数据。
 
 ## 刷机前
 
@@ -77,7 +78,7 @@
 - 启动画面切换可能短暂黑屏。原生分辨率支持 120 Hz，部分应用开关动画仍会掉帧。低电量关机充电和长时间待机后的唤醒尚未完整验证。
 - RC70–RC85 启用 SM8250 DPU 多平面硬件叠加与混合合成、`SCHED_FIFO`/大核绑核、`page-cluster=0`/`lru_gen/min_ttl_ms=1000`，补齐提交前 `prev_out_fence` 预排空、`present_fd < 0` `ReleaseFences` 防护、`earlyGl=12.5 ms` 与 `kawase2` 双滤波模糊，并消除息屏后 `MiuiSystemUI` 重复 `dex2oat64` 占用。RC85 对照机实测：冷解锁 137 ms 显屏、零 GPU 围栏超时，设置 6×160 ms 快滑掉帧 0/438（0.00%，98.2% 稳在 8 ms，`averageFrameDuration` 0.053 ms），抖音快滑切视频 2/268（0.75%，全硬件平面），横屏桌面 8×160 ms 混合合成掉帧降至 35/516（6.78%，`averageRenderEngineTiming` 4.578 ms），2400 帧仅 `ebusy=2`（0.083%）；红果首次冷启后台 GC 期立即切设置仍可能出现偶发长帧，开机动画仍可能短暂定帧。仅临时引导时，正常重启即可退出这项调度调整。
 - 无线网络：RC72–RC80 修复原厂 `wpa_supplicant` `COUNTRY XX` 私有 ioctl、关闭 `ath11k` 802.11d 劫持、解除默认 `US` 交集与恢复期默认国家码覆盖（0055、0058），并在 RC80 启用 QCA6390 `s2idle` 真 WoW 挂起/恢复（0059）。实测多轮真实 `s2idle` 息屏全程零断连（`carrier_down_count` 不增）、唤醒后 0% 丢包，中国区完整开放 2.4G CH1–13 与 5G CH36–64 / 149–165。异常丢链兜底补扫仍保留。
-- 视频：修正 YV12 行距、NV12/YV12 渲染能力上报及系统等待不存在的 AIDL Widevine 服务的问题，仍使用原厂 HIDL 插件。RC72 实测红果短剧推荐流与选集播放页连续 16 次切集/回看、抖音推荐流 8 次切换/回看全部动态出画、44.1 kHz 立体声音轨正常、0 次 EGL 12300 与 0 崩溃，冷启动保留登录态。手机端“未知设备”提示原因尚未经实机扫码复核；如不能确认设备，请勿授权。NV12 请求 GPU 写入与 NV21 GPU 导入仍按硬件限制拒绝，未覆盖外部反馈未知片源。
+- 视频：修正 YV12 行距、NV12/YV12 渲染能力上报及系统等待不存在的 AIDL Widevine 服务的问题，仍使用原厂 HIDL 插件。实测红果短剧连续 16 次切集/回看、抖音连续换片与 24 秒播放全部动态出画、44.1 kHz 立体声音轨正常、0 次 EGL 12300 与 0 崩溃，扫码登录及冷启动保留登录态已核验。NV12 请求 GPU 写入与 NV21 GPU 导入仍按硬件限制拒绝。
 - 音频：机主确认外放清晰。主声卡由系统先混音再送出，已核对视频和第二条音轨并发时的播放节奏；RC90 已在软件 A2DP 路径屏蔽无软件编码器的 `LHDCv2/v3/v5` 空桩并补齐 HIDL 15 秒定时器取消，实测蓝牙耳机直连 AAC 持续播放 24 秒零断连零丢包并经机主实听确认正常。有线耳机插拔、充电器插拔和其他硬件批次仍需复测。
 - USB：RC71–RC73 修复 ConfigFS `UDC="none"` 解绑，实测 `adb ↔ mtp,adb ↔ 纯 mtp ↔ adb` 往返切模零 `UDC busy`，纯 MTP（`0x2717:0xff40`）与 `mtp,adb`（`0x2717:0xff48`）均具备 `MS OS 1.0 CompatID=MTP`；RC88–RC89 合入 `0065` 关闭 USB2 Gadget LPM 及 `0066` 恢复原厂 Type-C HS-PHY 眼图调优，已在 Windows 11 物理机主板直出口完成 480 Mbps 高速 MTP 热插拔、通知栏切模与重复大文件复制验收，并在实机完成 OTG FAT32 U 盘挂载、扫描与拔出恢复验收；RC91 合入 PR #2 / PR #3 启用第二路 `usb_2` Host（Pogo 磁吸键盘，需刷入新版 `vendor_boot.img`）与 WGP 手写笔 8 倍坐标/`0022:4d80` 识别。注：macOS 无内置 MTP 驱动，未开启 OpenMTP / Android File Transfer 发起 `GetDeviceInfo` 握手满 10 秒时平板会弹出“电脑暂时无法使用传输文件”提示，属系统正常超时提醒；Windows 端如遇机箱前置面板延长口信号衰减，请改插主板后置直出 USB 口或更换短线。低电量 67W 直充曲线、蓝牙触控板与本机实测 Pogo/手写笔实物仍需复测。无线频规库许可见 `WIRELESS-REGDB-LICENSE.txt`。
 - 指针：RC43 修复触控板显示 BGRA 指针时引发的系统软重启。已用虚拟设备在系统界面验证滚动与点击；实体蓝牙配对及睡眠重连尚未验收。

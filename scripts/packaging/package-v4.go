@@ -16,7 +16,10 @@ import (
 	"strings"
 )
 
-const releaseBase = "elish-OS4.0.6.0.XPYCNXM-6.18.32-v4"
+const (
+	releaseBase   = "elish-OS4.0.6.0.XPYCNXM-6.18.32-v4"
+	releaseFormal = "elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v4"
+)
 
 // 核对 boot.img / boot_noroot.img 中新增的 FunctionFS USB 规则覆盖与仓库源码一致。
 func checkUsbConfigfsOverlay(boot string, expected []byte) {
@@ -103,18 +106,27 @@ func checkUpgradeTarget(boot string, script []byte) {
 }
 
 func main() {
-	checkOnly := len(os.Args) == 3 && os.Args[1] == "--check-boot"
-	if !checkOnly && len(os.Args) != 4 {
-		log.Fatal("用法：package-v4 <解包的 v3 目录> <新启动镜像目录> <新 super.img> 或 package-v4 --check-boot <新启动镜像目录>")
+	args := os.Args[1:]
+	formalRelease := false
+	if len(args) > 0 && args[0] == "--release" {
+		formalRelease = true
+		args = args[1:]
 	}
-	// 以实际镜像目录命名，不让升级后的镜像沿用上次手填的 RC 编号。
-	boot, err := filepath.EvalSymlinks(os.Args[2])
+	checkOnly := len(args) == 2 && args[0] == "--check-boot"
+	if !checkOnly && len(args) != 3 {
+		log.Fatal("用法：package-v4 [--release] <解包的 v3 目录> <新启动镜像目录> <新 super.img> 或 package-v4 [--release] --check-boot <新启动镜像目录>")
+	}
+	// 候选包按实际 rc 目录名编号；传入 --release 时生成正式 release-v4 命名包。
+	boot, err := filepath.EvalSymlinks(args[1])
 	check(err)
 	candidate := filepath.Base(filepath.Dir(boot))
 	if filepath.Base(boot) != "images" || !regexp.MustCompile(`^rc[1-9][0-9]*$`).MatchString(candidate) {
 		log.Fatal("请指定 rc编号/images 目录，不使用未编号或诊断镜像打包")
 	}
 	release := releaseBase + "-" + candidate + "-test"
+	if formalRelease {
+		release = releaseFormal
+	}
 	upgrade, err := os.ReadFile("deploy/fastboot/check-upgrade.sh")
 	check(err)
 	upgrade = bytes.ReplaceAll(upgrade, []byte("\r\n"), []byte("\n"))
@@ -147,7 +159,7 @@ func main() {
 		fmt.Println(release, "两种 boot 的认证入口、升级档案和 vendor_boot 第一阶段 fstab 检查通过，未打包。")
 		return
 	}
-	base, super := os.Args[1], os.Args[3]
+	base, super := args[0], args[2]
 	const regdb = "wireless-regdb-2026.09.03"
 	license, err := exec.Command("tar", "-xOJf", "build/"+regdb+".tar.xz", regdb+"/LICENSE").Output()
 	check(err)
