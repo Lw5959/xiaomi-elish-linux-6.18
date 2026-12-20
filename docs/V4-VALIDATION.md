@@ -4,7 +4,16 @@
 
 01–18 来自其他用户和远端 issue；19–20 为外设需求；21 是机主在本机补充的反馈。对照机为 elish / CSOT / FPC，运行 OS4.0.6.0.XPYCNXM、6.18.32-elish，连接 macOS USB，未接原厂快充头。下文区分对照机观测和外部复现。
 
-## 当前进度 · 2026-12-20 15:48 北京时间
+## 当前进度 · 2026-12-20 16:18 北京时间
+
+**07 `release-v4.7z` 完整解压与实机持久 `--keep-data` 保数据线刷验收通过（TODO 推进至 15/22，剩余 7 项独立拆出）。**
+- **实机完整刷机流程验收（`e7b9a941`）**：完整解压 `dist/elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v4.7z`（SHA-256 `d3108317cc83e279095c217b41d4389d4de89a7f4390fe0f7f477a6d8282069f`），在解压目录内执行 `shasum -a 256 -c SHA256SUMS.txt` 22 项全 `OK`，随后执行 `./flash_all_except_storage.sh --keep-data -s e7b9a941`：通过只读预检（`ELISH_KEEP_DATA_CHECK_OK`）→ 自动重启进 Fastboot → 依次刷入 `vbmeta_a/b`、`vbmeta_system_a/b`、`dtbo_a`、`vendor_boot_a`、`boot_a` 与 13 分片 `super.img`（216.7 s）→ 激活 A 槽并冷启（总耗时 4 分 37 秒，退出码 `0`）。
+- **新版 `vendor_boot.img` DTB 实机生效确认**：
+  - PR #2 Pogo 磁吸键盘第二路 USB2 Host 已自动拉起：`/sys/bus/platform/devices/88e4000.phy`、`a8f8800.usb`、`a800000.usb/xhci-hcd.4.auto` 全部绑定，**`1-1: 3206:3ffc Pad`**（Nanosic WN8031F 键盘 MCU）首启免手动自动枚举成功，`/sys/devices/platform/xiaomi-keyboard/{attached=1,irq_count=8}`；
+  - 板载三路热敏电阻 IIO 通道全部在线：`skin_therm=33.4℃`、`pa_therm1=32.0℃`、`skin_msm_therm=30.9℃`。
+- **保数据与凭据保留最终验收（勾选第 07 项）**：机主以原锁屏密码一次正常解锁，`sys.user.0.ce_available=true`，用户目录、已装应用、Magisk 31.1 + LSPosed 全部保留无损，再次运行 `check-upgrade.sh` 返回 `ELISH_KEEP_DATA_CHECK_OK`，`0` 新 tombstone，`THERMAL_RES_ENOENT=0`，`TOUCH_ZYGISK_MAPS=NONE`。
+
+## 2026-12-20 15:48 北京时间
 
 **05、06、10、18、21 RC91 底层两项打磨 + 社区 PR #2/#3 合入与 `vendor_boot` DTB 补齐、双镜像全量复验及唯一统一 `.7z` 交付（TODO 更新至 14/22，剩余 8 项已按“缺外设/独立专项”与“需持久刷机/长稳离电”独立拆出）。**
 - **RC91 底层两项打磨（对照机实测 100% 通过）**：
