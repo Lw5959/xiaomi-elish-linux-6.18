@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	releaseBase   = "elish-OS4.0.6.0.XPYCNXM-6.18.32-v4"
-	releaseFormal = "elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v4"
+	releaseBase   = "elish-OS4.0.6.0.XPYCNXM-6.18.32-v5"
+	releaseFormal = "elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v5"
 )
 
 // 核对 boot.img / boot_noroot.img 中新增的 FunctionFS USB 规则覆盖与仓库源码一致。
@@ -132,7 +132,13 @@ func main() {
 	upgrade = bytes.ReplaceAll(upgrade, []byte("\r\n"), []byte("\n"))
 	usbConfigfs, err := os.ReadFile("scripts/ramdisk/init.usb.configfs.rc")
 	check(err)
-	for _, name := range []string{"boot.img", "boot_noroot.img"} {
+	bootImages := []string{"boot.img", "boot_noroot.img"}
+	hasKsu := false
+	if _, err := os.Stat(filepath.Join(boot, "boot_ksu.img")); err == nil {
+		bootImages = append(bootImages, "boot_ksu.img")
+		hasKsu = true
+	}
+	for _, name := range bootImages {
 		checkUpgradeTarget(filepath.Join(boot, name), upgrade)
 		checkUsbConfigfsOverlay(filepath.Join(boot, name), usbConfigfs)
 	}
@@ -156,7 +162,7 @@ func main() {
 		}
 	}
 	if checkOnly {
-		fmt.Println(release, "两种 boot 的认证入口、升级档案和 vendor_boot 第一阶段 fstab 检查通过，未打包。")
+		fmt.Printf("%s %d 种 boot 的认证入口、升级档案和 vendor_boot 第一阶段 fstab 检查通过，未打包。\n", release, len(bootImages))
 		return
 	}
 	base, super := args[0], args[2]
@@ -211,7 +217,12 @@ func main() {
 	addFile("FACE-LICENSES.txt", "docs/FACE-LICENSES.txt")
 	add("WIRELESS-REGDB-LICENSE.txt", bytes.NewReader(license), int64(len(license)), 0644)
 	addFile("Magisk-v31.1.apk", filepath.Join(base, "Magisk-v31.1.apk"))
-	for _, script := range []string{"flash_all", "flash_all_except_storage", "flash_all_no_magisk", "flash_all_except_storage_no_magisk"} {
+	flashScripts := []string{"flash_all", "flash_all_except_storage", "flash_all_no_magisk", "flash_all_except_storage_no_magisk"}
+	if hasKsu {
+		addFile("KernelSU_v3.3.2_32767-release.apk", "build/ksu/KernelSU_v3.3.2_32767-release.apk")
+		flashScripts = append(flashScripts, "flash_all_ksu", "flash_all_except_storage_ksu")
+	}
+	for _, script := range flashScripts {
 		for _, ext := range []string{".sh", ".bat"} {
 			name := script + ext
 			data, err := os.ReadFile(filepath.Join("deploy/fastboot", name))
@@ -228,7 +239,7 @@ func main() {
 	for _, name := range []string{"dtbo.img", "metadata.img", "vbmeta.img", "vbmeta_system.img"} {
 		addFile("images/"+name, filepath.Join(base, "images", name))
 	}
-	for _, name := range []string{"boot.img", "boot_noroot.img", "vendor_boot.img"} {
+	for _, name := range append(bootImages, "vendor_boot.img") {
 		addFile("images/"+name, filepath.Join(boot, name))
 	}
 	addFile("images/super.img", super)

@@ -2,7 +2,7 @@
 on early-fs
     # 仅原厂认证链声明兼容档案。更换凭据提供方、加密或分区布局时必须更新档案。
     setprop ro.elish618.data_profile k81a-qti-f2fs-a1
-    setprop ro.elish618.generation 4
+    setprop ro.elish618.generation 5
     insmod /debug_ramdisk/elish_qseecom.ko
     # 只提供 libion。把整个 ramdisk 加到搜索路径会覆盖 VNDK 30 的 libcutils。
     mkdir /dev/elish618_ov/fpc 0755 root root

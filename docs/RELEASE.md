@@ -1,10 +1,23 @@
-# 小米平板 5 Pro Wi-Fi · 澎湃 OS 4（Linux 6.18.32）v4 正式线刷包
+# 小米平板 5 Pro Wi-Fi · 澎湃 OS 4（Linux 6.18.32）v5 正式线刷包
 
-仅适用于 **elish / K81A / M2105K81AC**，澎湃 OS 4（`OS4.0.6.0.XPYCNXM`），Linux `6.18.32`（发行档案：`elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v4`）。不是卡刷包，请勿用于 5G 版或其他机型。
+仅适用于 **elish / K81A / M2105K81AC**，澎湃 OS 4（`OS4.0.6.0.XPYCNXM`），Linux `6.18.32`（发行档案：`elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v5`）。不是卡刷包，请勿用于 5G 版或其他机型。
 
-**不必选择屏幕或指纹厂商。** 两个 boot 只区分是否启用 Root，共用一个 `vendor_boot.img`。开机时根据 ABL 的面板 ID 自动匹配 CSOT / BOE 与对应触控固件，原厂指纹服务独立识别 FPC / Goodix。目前已在 CSOT + FPC 对照机上完成双启动镜像（`boot.img` / `boot_noroot.img`）验证；BOE 面板、Goodix 指纹、关机充电与完整持久升级流程仍建议在充分备份后实测。
+**不必选择屏幕或指纹厂商。** 三个 boot 只区分 Root 方案（Magisk / 免 Root / KernelSU v3.3.2），共用一个 `vendor_boot.img`。开机时根据 ABL 的面板 ID 自动匹配 CSOT / BOE 与对应触控固件，原厂指纹服务独立识别 FPC / Goodix。目前已在 CSOT + FPC 对照机上完成三种启动镜像（`boot.img` / `boot_noroot.img` / `boot_ksu.img`）与实机持久刷入验证；BOE 面板、Goodix 指纹仍建议在充分备份后实测。
 
-本归档为 **v4 正式版线刷包**（基于 RC91 全量验收版定版），在 v3 基线上合入了全部实机根因修复与社区 PR #2 / PR #3（`@GustavMhaler`），已完成 `TODO.md` **14/22** 项验收（其余 8 项缺外设/独立安全专项/长稳项见下方及 [TODO.md](../TODO.md)）：
+本归档为 **v5 正式版线刷包**，在 v4 正式版基础上完成了硬件视频解码补齐、低电量/多次重启掉 Fastboot 根治、5 GHz Wi-Fi 扫描时间戳修复、开机首次解锁换页风暴与 THP 整理卡顿根除、全局 120 Hz 解锁、横竖屏切换调度优化以及社区 PR #7（`@GustavMhaler`）合入：
+- **主线 Venus 硬件视频解码补齐（`elish618_codec2` AIDL V2）**：基于主线 V4L2 stateful `qcom-venus-decoder` 实现原生 AIDL V2 Codec2 硬件解码服务，补齐 `c2.qti.avc.decoder`、`c2.qti.hevc.decoder`、`c2.qti.vp9.decoder`、`c2.qti.vp8.decoder`、`c2.qti.mpeg2.decoder` 五类高通硬件解码器并经 VINTF 清单正确注册，消除纯软解瓶颈；真机五类编码器硬解验证 5/5 全部通过。
+- **低电量自动关机充电进 Fastboot 与多次重启掉 Fastboot 根治（Issue #5，`elish618_bootctrl` + [0069](../patches/0069-power-qcom-pon-disarm-failsafe-after-boot.patch)）**：
+  - 新增原生 AIDL V1 `IBootControl/default`（`elish618_bootctrl`），使系统 `update_verifier` 在正常启动后将 GPT `boot_a` 槽位标记为 `successful=1`，彻底终止多次重启后 `slot-retry-count` 耗尽回落 Fastboot 的问题；
+  - `0069` 在内核 `qcom-pon` 补齐正常开机完成及离线充电入口解除故障安全锁存（`boot_failsafe_armed=0`），防止低电自动关机后插电重启因锁存的 `mode-bootloader` 误入 Fastboot。
+- **5 GHz Wi-Fi 扫描结果缺少 `boottime_ns` 修复（Issue #6，[0068](../patches/0068-wifi-ath11k-set-rx-boottime-ns.patch)）**：在主线 `ath11k` 接收管理帧路径补齐 `rx_status->boottime_ns = ktime_get_boottime_ns()`，修复 5 GHz 热点扫描年龄异常过期与列表不刷新问题。
+- **开机首次解锁严重卡顿与 THP 内存抖动根除（`elish618_common.sh` / `elish618_early.sh` / `elish618_adb_guardian.sh`）**：在 `zygote` 启动前将透明大页切换为 `madvise` 并关闭 `defrag` / `khugepaged/defrag`（消除 `CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS=y` 引发的数千次 2 MB 分配回退、5 GB `kcompactd` 搬移与 `allocstall` 卡顿），同步将全局及非冻结 `memcg` `swappiness` 压至 `10`、`watermark_scale_factor=100`、`min_free_kbytes=32768`、`lru_gen/min_ttl_ms=5000` 并关闭 `mimd.reclaim` / `use_boot_compact`。实机冷启首次解锁后 35 秒 `ZRAM` 由 `915 MB` 降至 `2 MB`（`+0` 新增换出、`allocstall=0`、`SystemUI/桌面/SF/system_server` `VmSwap` 全 `0 kB`、`PSI Memory` 峰值由 `4.07%` 降至 `1.13%`）。
+- **全局 120 Hz 帧率解锁与横竖屏切换提速（`elish618_common.sh` / `elish618_props.sh` / `elish618_adb.sh` / `elish618_adb_guardian.sh` / `elish618_composer3.cpp`）**：
+  - 解除 `ro.surface_flinger.game_default_frame_rate_override=60`、关闭 `persist.sys.smartpower.display.enable`、`ro.display.mimotion`、`persist.vendor.video.dfps` 与 `refresh_rate_switching`，消除 `MirimRefreshRatePolicy` / `MI-SF vsync 60` 降帧；设置横屏快滑实测 `663` 帧仅 `1` 帧超时（99.85% 稳 120 Hz），小米笔记与抖音前台均锁定 `120.00 Hz`；
+  - 将 `/dev/cpuctl/display` 提升至 `uclamp.min=60`、`cpu.shares=5120`（与 `top-app` 同级），交互组保底 `uclamp.min=45`（`perfboost=60`），`com.miui.miwallpaper` 纳入空闲 `speed` 编译，`composer3` 增强混合合成吸收；通知栏连续下拉 5 次 `1842` 帧掉帧率 `0.71%`、`Davey!=0`，设置页旋转 RE 均值 `1.386 ms`，桌面旋转 `8 ms` 帧占比 `82.6%`；实测 LPDDR5 内存带宽达 `26.16 GB/s`（`2736 MHz / 5472 MT/s` 满频，未限速）。
+- **社区 PR #7 合入（`@GustavMhaler`）**：新增可选的 Pogo 实体磁吸键盘输入法切换脚本（[scripts/optional/](../scripts/optional/)）。
+- **新增 KernelSU v3.3.2 内核级 Root 版本（`boot_ksu.img`）**：独立编译集成上游 `tiann/KernelSU v3.3.2`（版本号 `32767`，`CONFIG_KSU=y` + `CONFIG_KPROBES=y`）的 Linux 6.18.32 内核与配套签名驱动模块；通过 `elish618_ksu.sh` 在 `post-fs` 阶段独立保留 `resetprop` 并彻底隔离 `magiskd`/`su`，消除与 `ksud` 的模块目录争抢，配套提供 `KernelSU_v3.3.2_32767-release.apk` 及一键线刷脚本（`flash_all*_ksu.{sh,bat}`）。已在对照机完成冷启实测，全部 11 个签名模块、Venus 硬解、120 Hz、原厂指纹/认证链及 `ksud` 钩子均正常工作。
+
+以下保留 v4 正式版已包含并持续生效的全部基础修复（已于 v5 回归确认）：
 - **HyperOS `thermal_message` 只读温感兼容与零 `ENOENT` 刷屏（RC91，[0067](../patches/0067-thermal-elish-mi-thermal-message.patch)）**：仅在 `xiaomi,elish` 下注册 `/sys/devices/virtual/thermal/thermal_message`（`/sys/class/thermal/thermal_message`）只读属性 `board_sensor_temp`、`ambient_sensor_temp`、`temp_state`、`sconfig`，直接读取真实主线温区（优先 `skin_therm`、回退 `battery`，单位毫摄氏度，不伪造温度也不干预热保护）；实机消除 `ThermalResourceMonitor` 每 10 秒 `FileNotFoundException` 刷屏（`ENOENT` 归零），`dumpsys scenariorecognition` 机身温度恢复真实读数（`NORMAL`），`IThermal/default` 保持正常。
 - **`elish618_touch_settings` 降权与开机零崩溃（RC91，`init.elish618.base.rc`）**：在 `sys.boot_completed=1` 授予 `/sys/bus/spi/devices/spi4.0/power/wakeup` 为 `system:system 0664`，将 `elish618_touch_settings` 改为 `user system` 经 `/system/bin/sh -c "exec /system/bin/app_process64 ..."` 启动；实机确认 `libzygisk.so` 零注入（`maps=NONE`）、双镜像冷启 **0 新 tombstone**，且切换 `double_tap_to_wake` 实时同步 `wakeup` 节点。
 - **官方磁吸键盘（Pogo Pin）USB2 Host 与 MCU 上电（RC91，合入 PR #2 @GustavMhaler 并补齐 `vendor_boot` DTB 叠加）**：新增 `sm8250-xiaomi-elish-keyboard.dtsi` 启用 `usb_2` Host、`usb_2_hsphy` 供电与 `gpio155` 上拉，升级 `elish_pogo_kb_mon` 执行 `VDD(GPIO127) → 80 ms → RST(GPIO141) 30 ms` 上电复位时序，并在 `pack-display.mjs` 补齐 `vendor_boot.img` ABL DTB 叠加与节点断言（完整键盘枚举需配合新 `vendor_boot.img`；通用 HID 复合键鼠在原厂设置页的标签显示限制详见 PR #2）。
@@ -42,13 +55,15 @@
 
 ## 选择一个脚本
 
-**保数据按兼容条件判断，不限定来源必须是 v3。** 旧版没有标记时，仅接受已知 OS4.0.6.0.XPYCNXM / 6.18.32-elish 基线；新版须匹配 `k81a-qti-f2fs-a1`，且来源代数不得高于目标。两条路径均核对原厂认证服务、用户解锁、虚拟 A/B、七个逻辑分区和数据挂载。相同档案可支持同代更新和后续升级；将来 v5 需用 v5 自己的包检查，不能拿 v4 包降级。软件凭据、无法解锁、来源不明或正在合并更新时请停止。`--from-v3` 只是 `--keep-data` 的旧别名，同样执行检查。检查不迁移密码或应用密钥。
+**保数据按兼容条件判断，支持同源 v3 / v4 直接升级到 v5。** 旧版没有标记时，仅接受已知 OS4.0.6.0.XPYCNXM / 6.18.32-elish 基线；新版须匹配 `k81a-qti-f2fs-a1`，且来源代数不得高于目标（v5 目标代数为 `5`，放行 v3/v4/v5，阻止向旧代 v4 降级）。两条路径均核对原厂认证服务、用户解锁、虚拟 A/B、七个逻辑分区和数据挂载。软件凭据、无法解锁、来源不明或正在合并更新时请停止。`--from-v3` 只是 `--keep-data` 的旧别名，同样执行检查。检查不迁移密码或应用密钥。
 
 | 用户数据 | Root | macOS / Linux | Windows |
 | --- | --- | --- | --- |
-| 保留 | Magisk | `./flash_all_except_storage.sh --keep-data` | `flash_all_except_storage.bat --keep-data` |
+| 保留 | Magisk v31.1 | `./flash_all_except_storage.sh --keep-data` | `flash_all_except_storage.bat --keep-data` |
+| 保留 | KernelSU v3.3.2 | `./flash_all_except_storage_ksu.sh --keep-data` | `flash_all_except_storage_ksu.bat --keep-data` |
 | 保留 | 无 | `./flash_all_except_storage_no_magisk.sh --keep-data` | `flash_all_except_storage_no_magisk.bat --keep-data` |
-| **清空** | Magisk | `./flash_all.sh --erase-data` | `flash_all.bat --erase-data` |
+| **清空** | Magisk v31.1 | `./flash_all.sh --erase-data` | `flash_all.bat --erase-data` |
+| **清空** | KernelSU v3.3.2 | `./flash_all_ksu.sh --erase-data` | `flash_all_ksu.bat --erase-data` |
 | **清空** | 无 | `./flash_all_no_magisk.sh --erase-data` | `flash_all_no_magisk.bat --erase-data` |
 
 在解压目录中运行所选命令，不传 `--panel`。不带确认参数时脚本会停止。MiFlash 不会自动传递这些参数，请使用命令行。**不要为解决保数据入口报错而改用清空命令**。不要在升级快照合并过程中操作。
@@ -72,7 +87,7 @@
 若出现开机动画后回到锁屏，`current_sf_abort` 会筛选 SurfaceFlinger 的纹理创建失败时间、尺寸和格式。请说明当时正在解锁、移动指针还是播放视频；格式本身不能确定是哪个应用引起。完整重启可能清除这部分记录。
 
 - 首次启动可能需要用绑定的小米账号激活。请设置并记住锁屏密码。使用 USB 调试时，首次连接需在平板上确认授权。
-- 带 Root 版本可安装随包提供的 Magisk 31.1 管理器。无 Root 版本仍使用 magiskinit 引导，不启用 Magisk 的 Root 服务。
+- 带 Magisk Root 版本可安装随包提供的 `Magisk-v31.1.apk`；KernelSU 版本可安装随包提供的 `KernelSU_v3.3.2_32767-release.apk`（如从 Magisk 切换至 KernelSU，建议先移除冲突的 Magisk 专有模块，Zygisk 能力可改用 ZygiskNext / ReZygisk）；无 Root 版本仅使用 `magiskinit` 释放主线 HAL，不启用 Root 服务。
 - 本移植系统关闭了 AVB 校验，SELinux 处于 Permissive 模式，用户数据未启用文件级加密。请勿将本机用于存放敏感数据。
 - 指纹使用原厂认证服务。人脸解锁采用 2D 软件比对，未接入 TEE，不能用于支付认证。相关开源许可见 `FACE-LICENSES.txt`。
 - 启动画面切换可能短暂黑屏。原生分辨率支持 120 Hz，部分应用开关动画仍会掉帧。低电量关机充电和长时间待机后的唤醒尚未完整验证。

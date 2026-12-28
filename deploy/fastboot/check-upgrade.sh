@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # 在原系统首次解锁后通过 adb shell sh 运行。版本号只用于拒绝降级，不能代替数据兼容性检查。
-target_generation=4
+target_generation=5
 target_profile=k81a-qti-f2fs-a1
 stop() {
   echo "停止保数据升级：$1。不要清除凭据或改用清空脚本。" >&2
