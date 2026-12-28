@@ -1,12 +1,14 @@
 @echo off
 setlocal EnableDelayedExpansion
 :: Xiaomi Pad 5 Pro (elish) HyperOS 4 (OS4.0.6.0) + Linux 6.18.32 Fastboot Flash Script (Keep User Storage)
-:: CLI: flash_all_except_storage.bat --keep-data -s <serial> [--no-magisk]
+:: CLI: flash_all_except_storage.bat --keep-data -s <serial> [--no-magisk|--ksu]
 
 set "BASE_DIR=%~dp0"
 set "IMG_DIR=%BASE_DIR%images"
 set "NO_MAGISK=%ELISH_NO_MAGISK%"
 if "%NO_MAGISK%"=="" set "NO_MAGISK=0"
+set "USE_KSU=%ELISH_KSU%"
+if "%USE_KSU%"=="" set "USE_KSU=0"
 set "FB_ARGS="
 set "REQUESTED="
 set "KEEP_DATA=0"
@@ -41,9 +43,18 @@ if /I "%~1"=="--no-magisk" (
     shift
     goto parse_args
 )
-echo Stopped before flashing. Use only --keep-data, -s SERIAL and --no-magisk.
+if /I "%~1"=="--ksu" (
+    set "USE_KSU=1"
+    shift
+    goto parse_args
+)
+echo Stopped before flashing. Use only --keep-data, -s SERIAL, --no-magisk and --ksu.
 exit /B 1
 :args_done
+if "%NO_MAGISK%%USE_KSU%"=="11" (
+    echo Stopped before flashing. Cannot combine --no-magisk and --ksu.
+    exit /B 1
+)
 if not defined REQUESTED set "REQUESTED=%ANDROID_SERIAL%"
 if not defined REQUESTED goto serial_checked
 if /I "!REQUESTED!"=="unknown" exit /B 1
@@ -71,8 +82,10 @@ if "%CLEAN%"=="1" (
     fastboot %FB_ARGS% getvar partition-size:userdata 2>&1 | findstr /r /c:"^partition-size:userdata: *[^ ]" || (echo Cannot confirm userdata size. & exit /B 1)
 )
 
-:: 2. Resolve Linux 6.18.32 boot images (boot.img = Magisk v31.1, boot_noroot.img = no-root)
-if "%NO_MAGISK%"=="1" (
+:: 2. Resolve Linux 6.18.32 boot images (boot.img = Magisk v31.1, boot_noroot.img = no-root, boot_ksu.img = KernelSU v3.3.2)
+if "%USE_KSU%"=="1" (
+    set "BOOT_IMG=%IMG_DIR%\boot_ksu.img"
+) else if "%NO_MAGISK%"=="1" (
     set "BOOT_IMG=%IMG_DIR%\boot_noroot.img"
 ) else (
     set "BOOT_IMG=%IMG_DIR%\boot.img"

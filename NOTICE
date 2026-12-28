@@ -25,19 +25,24 @@ Component Licensing Summary
    Licensed under the GNU General Public License v3.0 or later (`GPL-3.0-or-later`).
    See `src/hexagonrpc/COPYING` for the full license text.
 
-4. Generated Android NDK AIDL headers and stubs (`src/aidl/`):
-   Derived from the Android Open Source Project (AOSP) hardware interface definitions.
-   Licensed under the Apache License, Version 2.0 (`Apache-2.0`).
+4. Generated Android NDK AIDL headers and stubs (`src/aidl/`) and AOSP Codec 2.0
+   VNDK interface headers (`src/codec2/include/`):
+   Derived from the Android Open Source Project (AOSP) hardware interface and
+   Codec 2.0 definitions. Licensed under the Apache License, Version 2.0 (`Apache-2.0`).
 
 5. Original userspace HAL bridges, shims, build tools, and packaging scripts
-   (`src/graphics/`, `src/camera/`, `src/bluetooth/`, `src/keymint/`,
-    `scripts/*`, `config/*`, `deploy/*`, `docs/*`):
+   (`src/graphics/`, `src/camera/`, `src/codec2/`, `src/bootctrl/`, `src/bluetooth/`,
+    `src/keymint/`, `scripts/*`, `config/*`, `deploy/*`, `docs/*`):
    Licensed under the GNU General Public License v2.0 (`GPL-2.0-only`).
 
 6. Optional software face unlock (`src/face/`):
    The daily image includes OpenCV 4.12.0 for Android, YuNet 2023mar,
    SFace 2021dec and the accompanying LLVM libc++ runtime. See
    `docs/FACE-LICENSES.txt` for upstream notices and licenses.
+
+7. Optional KernelSU boot variant (`boot_ksu.img`, `config/elish-6.18.32-ksu.fragment`):
+   Built from upstream `tiann/KernelSU` (`v3.3.2`). Kernel code is licensed under
+   `GPL-2.0-only`; userspace manager APK is licensed under `GPL-3.0-or-later`.
 
 Note on Device Firmware & Partition Backups
 -------------------------------------------

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 小米平板 5 Pro (elish) HyperOS 4 (OS4.0.6.0) + Linux 6.18.32 线刷脚本（清除用户数据）
 # 使用 Bash 从命令行运行：
-#   ./flash_all.sh --erase-data [-s <serial>] [--no-magisk]
+#   ./flash_all.sh --erase-data [-s <serial>] [--no-magisk|--ksu]
 set -euo pipefail
 
 if [ "${1:-}" != "--erase-data" ]; then
@@ -23,13 +23,17 @@ while [ $# -gt 0 ]; do
       export ELISH_NO_MAGISK=1
       shift
       ;;
+    --ksu)
+      export ELISH_KSU=1
+      shift
+      ;;
     -s)
       [[ -z "$serial" && -n "${2:-}" ]] || { echo '只能指定一次 -s <serial>。' >&2; exit 1; }
       serial=$2
       shift 2
       ;;
     *)
-      echo '清空入口只接受 -s <serial> 和 --no-magisk。' >&2
+      echo '清空入口只接受 -s <serial>、--no-magisk 和 --ksu。' >&2
       exit 1
       ;;
   esac

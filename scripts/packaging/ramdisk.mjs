@@ -8,7 +8,11 @@ export const kernelDir = process.env.ELISH_DIST_DIR || "dist";
 const qteeDir = process.env.ELISH_QTEE_DIR || "build/qtee";
 export const components = new Map([
     ["elish618_allocator", "build/graphics/elish618_allocator"],
+    ["elish618_bootctrl", "build/graphics/elish618_bootctrl"],
+    ["vintf_bootctrl_618.xml", "scripts/ramdisk/vintf/bootctrl.xml"],
     ["elish618_composer3", "build/graphics/elish618_composer3"],
+    ["elish618_codec2", "build/graphics/elish618_codec2"],
+    ["vintf_codec2_618.xml", "scripts/ramdisk/vintf/codec2.xml"],
     ["elish618_bluetooth", "build/graphics/elish618_bluetooth"],
     ["elish618_thermal", "build/graphics/elish618_thermal"],
     ["elish618_wait_wifi", "build/graphics/elish618_wait_wifi"],
@@ -38,7 +42,7 @@ export const softwareFace = new Map([
         .map(file => [file, join("build/face", file)]),
 ]);
 const faceDigests = new Map();
-export const extraFiles = ["elish_dual_fg.ko", "qcomtee.ko", "elish618_touch_settings.jar", "elish618_thermal", "elish618_wait_wifi"];
+export const extraFiles = ["elish_dual_fg.ko", "qcomtee.ko", "elish618_touch_settings.jar", "elish618_thermal", "elish618_wait_wifi", "elish618_codec2", "vintf_codec2_618.xml", "elish618_bootctrl", "vintf_bootctrl_618.xml"];
 if (useFpc) {
     components.set("elish618_fingerprint.sh", "scripts/ramdisk/elish618_fingerprint.sh");
     extraFiles.push("elish618_fingerprint.sh");
@@ -76,7 +80,7 @@ if (!useMiTee) {
 extraFiles.push("elish618_common.sh", "elish618_otg.sh", "elish618_office_index.sh", "elish618_wifi_only.xml", "elish618_mediadrm.sh");
 
 // 从当前停用清单生成服务覆盖，避免旧模板继续屏蔽已经恢复的原厂服务。
-export function updateInit(old) {
+export function updateInit(old, {ksu = false} = {}) {
     let baseRc = readFileSync("scripts/ramdisk/init.elish618.base.rc", "utf8");
     if (useFpc) {
         // 只移除软件认证宿主，保留同一模板里的显示、音频和启动任务。
@@ -92,11 +96,18 @@ export function updateInit(old) {
         // 这些覆盖项只执行 true，显式使用无特权用户，不继承 init 的 root 默认值。
         .map(name => `service ${name} /system/bin/true\n    user nobody\n    override\n    disabled\n    oneshot\n`)
         .join("\n");
-    const tail = old.indexOf("\n# 无 Root 版");
+    const tailIdx = old.indexOf("\n# 无 Root 版");
+    const tailText = ksu
+        ? "\n# KernelSU 版在 post-fs（post-fs-data 之前）隔离 magiskd/su，仅保留 resetprop 与主线 HAL overlay.d\n" +
+          "on post-fs\n" +
+          "    exec u:r:magisk:s0 0 0 -- /system/bin/sh /debug_ramdisk/elish618_ksu.sh\n" +
+          "on property:sys.boot_completed=1\n" +
+          "    exec u:r:magisk:s0 0 0 -- /system/bin/sh /debug_ramdisk/elish618_ksu.sh\n"
+        : (tailIdx < 0 ? "" : old.slice(tailIdx));
     const fpRc = useFpc ? readFileSync("scripts/ramdisk/init.elish618.fpc.rc", "utf8") : "";
     const faceFile = useMiTee ? "init.elish618.miface.rc" : "init.elish618.face2d.rc";
     const faceRc = "\n" + readFileSync(join("scripts/ramdisk", faceFile), "utf8");
-    return Buffer.from(header + "\n" + baseRc + "\n" + fpRc + faceRc + (tail < 0 ? "" : old.slice(tail)));
+    return Buffer.from(header + "\n" + baseRc + "\n" + fpRc + faceRc + tailText);
 }
 
 export function updateVendorManifest(manifest) {

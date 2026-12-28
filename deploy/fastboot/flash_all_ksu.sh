@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# 小米平板 5 Pro (elish) 线刷脚本：清除用户数据（KernelSU v3.3.2 版）
+# 用法：./flash_all_ksu.sh --erase-data [-s <serial>]
+set -euo pipefail
+BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
+exec env ELISH_KSU=1 "${BASE_DIR}/flash_all.sh" "$@"

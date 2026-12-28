@@ -8,6 +8,10 @@ IMAGE_NAME="${IMAGE_NAME:-elish-kernel-builder:arm64}"
 VOLUME_NAME="${VOLUME_NAME:-elish-6.18.32}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 8)}"
 KERNEL_VER="6.18.32"
+ELISH_KSU="${ELISH_KSU:-0}"
+KSU_TAG="v3.3.2"
+KSU_GIT_VERSION="2767"
+KSU_TARBALL_SHA256="a4e14f76f04569cc18cb32b8b6b75c3c4613d2964b75ddf19eafa4edeb47e4b3"
 DIST_DIR="${ELISH_DIST_DIR:-${ROOT_DIR}/dist}"
 SIGNING_ARGS=()
 CACHE_ARGS=()
@@ -50,8 +54,20 @@ printf '%s  %s\n' b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf5
 tar -xJf "$REGDB_ARCHIVE" -C "${ROOT_DIR}/firmware" --strip-components=1 \
   "$REGDB/regulatory.db" "$REGDB/regulatory.db.p7s"
 
+if [ "${ELISH_KSU}" = "1" ]; then
+  mkdir -p "${ROOT_DIR}/build/ksu"
+  KSU_ARCHIVE="${ROOT_DIR}/build/ksu/KernelSU-${KSU_TAG}.tar.gz"
+  if [ ! -s "${KSU_ARCHIVE}" ]; then
+    curl -fL --remove-on-error "https://github.com/tiann/KernelSU/archive/refs/tags/${KSU_TAG}.tar.gz" -o "${KSU_ARCHIVE}"
+  fi
+  printf '%s  %s\n' "${KSU_TARBALL_SHA256}" "${KSU_ARCHIVE}" | shasum -a 256 -c -
+fi
+
 docker run --rm \
   ${SIGNING_ARGS[@]+"${SIGNING_ARGS[@]}"} \
+  -e ELISH_KSU="${ELISH_KSU}" \
+  -e KSU_TAG="${KSU_TAG}" \
+  -e KSU_GIT_VERSION="${KSU_GIT_VERSION}" \
   -v "${VOLUME_NAME}:/work" \
   ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"} \
   -v "${ROOT_DIR}/build:/host-build" \
@@ -111,6 +127,20 @@ if [ -d /cached-msm ]; then
   ln -sf /bin/false /usr/bin/python3
 fi
 
+if [ \"\${ELISH_KSU}\" = \"1\" ]; then
+  echo \"==> 集成 KernelSU \${KSU_TAG} (KSU_VERSION=\$((30000 + KSU_GIT_VERSION)))...\"
+  rm -rf KernelSU drivers/kernelsu
+  mkdir -p KernelSU
+  tar -xzf \"/host-build/ksu/KernelSU-\${KSU_TAG}.tar.gz\" --strip-components=1 -C KernelSU \"KernelSU-\${KSU_TAG#v}/kernel\" \"KernelSU-\${KSU_TAG#v}/uapi\"
+  ln -s ../KernelSU/kernel drivers/kernelsu
+  grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/^endmenu/i source \"drivers/kernelsu/Kconfig\"' drivers/Kconfig
+  grep -q 'kernelsu/' drivers/Makefile || echo 'obj-\$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+else
+  rm -rf KernelSU drivers/kernelsu
+  sed -i '/drivers\/kernelsu\/Kconfig/d' drivers/Kconfig
+  sed -i '/kernelsu\//d' drivers/Makefile
+fi
+
 if ! grep -Eq 'CONFIG_KEYBOARD_GPIO[)][[:space:]]*[+]=[[:space:]]*gpio_keys[.]o' drivers/input/keyboard/Makefile; then
   echo '错误: 工作卷的键盘 Makefile 缺少 gpio_keys.o，请使用默认卷或指定新的 VOLUME_NAME。' >&2
   exit 1
@@ -119,6 +149,9 @@ fi
 echo '==> 生成基础 arm64 defconfig 并合并 elish 配置片段...'
 make O=\"\${OUT}\" ARCH=arm64 defconfig
 ./scripts/kconfig/merge_config.sh -m -O \"\${OUT}\" \"\${OUT}/.config\" /host-config/elish-6.18.32-android.fragment
+if [ \"\${ELISH_KSU}\" = \"1\" ]; then
+  ./scripts/kconfig/merge_config.sh -m -O \"\${OUT}\" \"\${OUT}/.config\" /host-config/elish-6.18.32-ksu.fragment
+fi
 ./scripts/config --file \"\${OUT}/.config\" --set-str MODULE_SIG_KEY \"\${ELISH_SIGNING_KEY:-certs/signing_key.pem}\"
 make O=\"\${OUT}\" ARCH=arm64 olddefconfig
 
@@ -164,7 +197,16 @@ for firmware in \${BUILTIN_FIRMWARE}; do
 done
 
 echo '==> 开始编译 Image / Image.gz / elish DTB / modules (jobs=${JOBS})...'
-make -j${JOBS} O=\"\${OUT}\" ARCH=arm64 Image Image.gz modules
+KSU_MAKE_ARGS=()
+if [ \"\${ELISH_KSU}\" = \"1\" ]; then
+  grep -qx 'CONFIG_KSU=y' \"\${OUT}/.config\" || { echo '错误: CONFIG_KSU=y 未生效。' >&2; exit 1; }
+  make -j${JOBS} O=\"\${OUT}\" ARCH=arm64 headers
+  KSU_MAKE_ARGS=(KSU_GIT_VERSION_VALID=1 KSU_GIT_VERSION=\"\${KSU_GIT_VERSION}\")
+fi
+make -j${JOBS} O=\"\${OUT}\" ARCH=arm64 \${KSU_MAKE_ARGS[@]+\"\${KSU_MAKE_ARGS[@]}\"} Image Image.gz modules
+if [ \"\${ELISH_KSU}\" = \"1\" ]; then
+  grep -q 'kernelsu_init' \"\${OUT}/System.map\" || { echo '错误: System.map 中未找到 kernelsu_init 符号。' >&2; exit 1; }
+fi
 # 只给两块板追加符号表，保留 Kbuild 对复用总线的地址检查规则。
 make -j${JOBS} O=\"\${OUT}\" ARCH=arm64 DTC_FLAGS_sm8250-xiaomi-elish-boe=-@ DTC_FLAGS_sm8250-xiaomi-elish-csot=-@ qcom/sm8250-xiaomi-elish-boe.dtb qcom/sm8250-xiaomi-elish-csot.dtb
 

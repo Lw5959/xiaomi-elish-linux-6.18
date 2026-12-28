@@ -20,6 +20,11 @@ if /I "%~1"=="--no-magisk" (
     shift
     goto parse_fb_args
 )
+if /I "%~1"=="--ksu" (
+    set "ELISH_KSU=1"
+    shift
+    goto parse_fb_args
+)
 if not "%~1"=="-s" exit /B 1
 if defined SERIAL exit /B 1
 if "%~2"=="" exit /B 1

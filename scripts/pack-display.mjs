@@ -2,7 +2,7 @@
 import {readFileSync, writeFileSync, mkdirSync} from "node:fs";
 import {
     components, extraFiles, kernelDir, readComponent, softwareFace,
-    updateInit, updateVendorManifest, useMiTee,
+    updateInit, updateVendorManifest, useFpc, useMiTee,
 } from "./packaging/ramdisk.mjs";
 import {basename, join} from "node:path";
 import {execFileSync} from "node:child_process";
@@ -30,14 +30,20 @@ function appendFile(records, header, file, inode, data, mode = 0o100644) {
 }
 
 // Android boot v3 使用 4 KiB 页，newc 内每个文件的名称和数据分别对齐到 4 字节。
-function rebuildBoot(name) {
-    const old = readFileSync(join(base, name));
+function rebuildBoot(name, {sourceName = name, bootImage = image, overrides = null, ksu = false} = {}) {
+    const readComp = key => overrides?.has(key) ? readFileSync(overrides.get(key)) : readComponent(key);
+    const old = readFileSync(join(base, sourceName));
     const header = Buffer.from(old.subarray(0, 4096));
     assert.equal(header.toString("ascii", 0, 8), "ANDROID!");
     assert.equal(header.readUInt32LE(40), 3);
     const start = 4096 + align(header.readUInt32LE(8), 4096);
     const cpio = gunzipSync(old.subarray(start, start + header.readUInt32LE(12)));
     const pending = new Map(components);
+    const bootExtra = [...extraFiles];
+    if (ksu) {
+        pending.set("elish618_ksu.sh", "scripts/ramdisk/elish618_ksu.sh");
+        bootExtra.push("elish618_ksu.sh");
+    }
     // 目录中的历史短名可能来自别的平板，只与 K81A 原厂文件逐字节比对。
     const touchFirmware = new Map([["nt36523-csot.bin", "fw01"], ["nt36523-boe.bin", "fw02_pen"]]);
     // 关机充电的 first-stage init 只读 /lib/modules，不执行 overlay.d。
@@ -46,7 +52,7 @@ function rebuildBoot(name) {
         ["lib", null], ["lib/modules", null],
         ["lib/modules/modules.dep", Buffer.from("elish_dual_fg.ko:\n")],
         ["lib/modules/modules.load.charger", Buffer.from("elish_dual_fg.ko\n")],
-        ["lib/modules/elish_dual_fg.ko", readComponent("elish_dual_fg.ko")],
+        ["lib/modules/elish_dual_fg.ko", readComp("elish_dual_fg.ko")],
     ]);
     // 在第二阶段 init 解析启动脚本前通过 magiskinit 覆盖 init.usb.configfs.rc，
     // 使纯 mtp/ptp 与 mtp,adb/ptp,adb 显式走 FunctionFS，避免命中不存在的 mtp.gs0/ptp.gs1。
@@ -81,6 +87,7 @@ function rebuildBoot(name) {
         // 人脸试验镜像还改写了 VINTF，不能把它作为后续打包的普通 FPC 底包。
         assert(!file.startsWith("overlay.d/sbin/miface__"), "请使用未启用人脸试验的 FPC 底包");
         if (chargerFiles.has(file) || overlaySystemFiles.has(file) || file === "overlay.d/sbin/adbd_elish" ||
+            (ksu && file === "overlay.d/sbin/elish618_noroot.sh") ||
             (useMiTee && file === "overlay.d/sbin/" + key && softwareFace.has(key))) {
             offset = next;
             continue;
@@ -96,10 +103,10 @@ function rebuildBoot(name) {
                 appendFile(records, Buffer.from(moduleHeader), path, nextInode++, data ?? Buffer.alloc(0),
                     data ? 0o100644 : 0o40755);
             }
-            for (const name of extraFiles) {
+            for (const name of bootExtra) {
                 if (!pending.has(name)) continue;
-                const mode = ["elish618_thermal", "elish618_wait_wifi", "elish618_office_index.sh"].includes(name) ? 0o100755 : 0o100644;
-                appendFile(records, Buffer.from(moduleHeader), "overlay.d/sbin/" + name, nextInode++, readComponent(name), mode);
+                const mode = ["elish618_thermal", "elish618_wait_wifi", "elish618_codec2", "elish618_bootctrl", "elish618_office_index.sh", "elish618_ksu.sh"].includes(name) ? 0o100755 : 0o100644;
+                appendFile(records, Buffer.from(moduleHeader), "overlay.d/sbin/" + name, nextInode++, readComp(name), mode);
                 pending.delete(name);
             }
         }
@@ -111,9 +118,9 @@ function rebuildBoot(name) {
             hasTurnip = true;
             records.push(cpio.subarray(offset, body), pad(mapTurnipBgra(cpio.subarray(body, body + size)), 4));
         } else if (init || manifest || (file === "overlay.d/sbin/" + key && pending.has(key))) {
-            const data = init ? updateInit(cpio.toString("utf8", body, body + size))
+            const data = init ? updateInit(cpio.toString("utf8", body, body + size), {ksu})
                 : manifest ? updateVendorManifest(cpio.toString("utf8", body, body + size))
-                : readComponent(key);
+                : readComp(key);
             const entry = Buffer.from(cpio.subarray(offset, body));
             entry.write(data.length.toString(16).padStart(8, "0"), 54, 8, "ascii");
             records.push(entry, pad(data, 4));
@@ -130,11 +137,12 @@ function rebuildBoot(name) {
     assert.equal(touchFirmware.size, 0, "缺少面板触控固件: " + [...touchFirmware.keys()].join(", "));
     assert(cpio.subarray(offset).every(b => !b));
     const ramdisk = gzipSync(pad(Buffer.concat(records), 512), {level: 6});
-    header.writeUInt32LE(image.length, 8);
+    header.writeUInt32LE(bootImage.length, 8);
     header.writeUInt32LE(ramdisk.length, 12);
-    const boot = Buffer.concat([header, pad(image, 4096), pad(ramdisk, 4096)]);
+    const boot = Buffer.concat([header, pad(bootImage, 4096), pad(ramdisk, 4096)]);
+    const bootRel = bootImage.toString("latin1").match(/Linux version (\S+) /)[1];
     writeFileSync(join(output, name), boot);
-    console.log(name, kernelRelease, boot.length);
+    console.log(name, bootRel, boot.length);
 }
 
 // 普通树与 ABL 树共用板级配置，分别按目标树的符号解析。
@@ -257,4 +265,22 @@ function rebuildVendorBoot() {
 rebuildBoot("boot.img");
 if (useMiTee) process.exit(0);
 rebuildBoot("boot_noroot.img");
+if (process.env.ELISH_KSU_DIST_DIR) {
+    const ksuDist = process.env.ELISH_KSU_DIST_DIR;
+    const ksuQtee = process.env.ELISH_KSU_QTEE_DIR;
+    const ksuImage = readFileSync(join(ksuDist, "Image"));
+    assert(ksuImage.includes("KernelSU"), "ELISH_KSU_DIST_DIR/Image 未包含 KernelSU 内核代码");
+    const ksuOverrides = new Map([["elish618_ksu.sh", "scripts/ramdisk/elish618_ksu.sh"]]);
+    for (const mod of ["ashmem_linux", "elish_dual_fg", "qcomtee", "nt36523_ts", "v4l2-mem2mem",
+                       "venus-core", "venus-dec", "venus-enc", "videobuf2-dma-contig"]) {
+        ksuOverrides.set(mod + ".ko", join(ksuDist, mod + ".ko"));
+    }
+    if (useFpc) {
+        assert(ksuQtee, "启用 ELISH_FPC=1 打包 KSU 镜像时必须指定 ELISH_KSU_QTEE_DIR");
+        for (const file of ["elish_fpc.ko", "elish_qseecom.ko", "libion.so"]) {
+            ksuOverrides.set(file, join(ksuQtee, file));
+        }
+    }
+    rebuildBoot("boot_ksu.img", {sourceName: "boot_noroot.img", bootImage: ksuImage, overrides: ksuOverrides, ksu: true});
+}
 rebuildVendorBoot();

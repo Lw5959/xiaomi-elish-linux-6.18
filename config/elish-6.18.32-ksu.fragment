@@ -1,0 +1,9 @@
+# 小米平板 5 Pro (elish) KernelSU v3.3.2 内建配置片段
+# 仅在 ELISH_KSU=1 时叠加到 elish-6.18.32-android.fragment，不改动普通 Magisk/无 Root 内核。
+CONFIG_KPROBES=y
+CONFIG_KRETPROBES=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_FTRACE=y
+CONFIG_FTRACE_SYSCALLS=y
+CONFIG_HEADERS_INSTALL=y
+CONFIG_KSU=y

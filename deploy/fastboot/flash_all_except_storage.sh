@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # 小米平板 5 Pro (elish) HyperOS 4 (OS4.0.6.0) + Linux 6.18.32 线刷脚本（保留用户数据）
 # 使用 Bash 从命令行运行：
-#   ./flash_all_except_storage.sh --keep-data -s <serial> [--no-magisk]
+#   ./flash_all_except_storage.sh --keep-data -s <serial> [--no-magisk|--ksu]
 set -euo pipefail
 
 BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
 IMG_DIR="${BASE_DIR}/images"
 
 NO_MAGISK="${ELISH_NO_MAGISK:-0}"
+USE_KSU="${ELISH_KSU:-0}"
 FB_ARGS=()
 KEEP_DATA=0
 CLEAN=0
@@ -32,12 +33,21 @@ while [ $# -gt 0 ]; do
       NO_MAGISK="1"
       shift
       ;;
+    --ksu)
+      USE_KSU="1"
+      shift
+      ;;
     *)
-      echo '已停止。屏幕与指纹自动识别，仅支持 --keep-data、-s <serial> 和 --no-magisk。' >&2
+      echo '已停止。屏幕与指纹自动识别，仅支持 --keep-data、-s <serial>、--no-magisk 和 --ksu。' >&2
       exit 1
       ;;
   esac
 done
+
+if [ "$NO_MAGISK" = 1 ] && [ "$USE_KSU" = 1 ]; then
+  echo '已停止，--no-magisk 与 --ksu 不能同时使用。' >&2
+  exit 1
+fi
 
 # Fastboot 不能识别旧密钥的签发服务。保留数据必须由机主明确确认升级来源。
 if [ "$KEEP_DATA" = 1 ] && [ "$CLEAN" = 1 ]; then
@@ -52,6 +62,7 @@ fi
 # 先核对整个刷写集合，再让平板退出正常系统。
 BOOT_IMG="${IMG_DIR}/boot.img"
 if [ "$NO_MAGISK" = 1 ]; then BOOT_IMG="${IMG_DIR}/boot_noroot.img"; fi
+if [ "$USE_KSU" = 1 ]; then BOOT_IMG="${IMG_DIR}/boot_ksu.img"; fi
 DTBO_IMG="${IMG_DIR}/dtbo.img"
 VBOOT_IMG="${IMG_DIR}/vendor_boot.img"
 VBMETA_IMG="${IMG_DIR}/vbmeta.img"
