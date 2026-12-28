@@ -1,0 +1,21 @@
+Subject: [PATCH] wifi: ath11k: populate ieee80211_rx_status.boottime_ns on mgmt RX
+
+ath11k_mgmt_rx_event() clears ieee80211_rx_status without populating
+boottime_ns. cfg80211 then treats scan results as lacking a valid boot
+timestamp or falls back inconsistently after AP TSF resets (such as a
+5 GHz router radio restart), causing Android WificondScannerImpl to drop
+fresh 5 GHz scan results as stale.
+
+Record ktime_get_boottime_ns() right after zeroing status, matching
+mac80211/wlcore handling.
+
+--- a/drivers/net/wireless/ath/ath11k/wmi.c
++++ b/drivers/net/wireless/ath/ath11k/wmi.c
+@@ -7565,6 +7565,7 @@
+ 	}
+ 
+ 	memset(status, 0, sizeof(*status));
++	status->boottime_ns = ktime_get_boottime_ns();
+ 
+ 	ath11k_dbg(ab, ATH11K_DBG_MGMT, "event mgmt rx status %08x\n",
+ 		   rx_ev.status);

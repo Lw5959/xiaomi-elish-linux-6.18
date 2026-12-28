@@ -1,0 +1,138 @@
+Subject: [PATCH] power: reset: qcom-pon: disarm bootloader failsafe after boot
+
+qcom_pon_probe() pre-arms PMIC PON_SOFT_RB_SPARE with mode-bootloader so
+early-boot crashes fall back to Fastboot. Previously it was only cleared
+by reboot_notifier during a graceful reboot; a low-battery UVLO cutoff or
+hard power loss bypassed reboot_notifier and left mode-bootloader latched,
+causing the next power-on or charge boot to enter Fastboot.
+
+Expose /sys/module/qcom_pon/parameters/boot_failsafe_armed (default 1) so
+userspace can disarm the PMIC failsafe once Android completes boot (or in
+offline charger mode), while registering an atomic panic_notifier to
+re-arm the OCIMEM bootloader cookie if a post-boot kernel panic occurs.
+
+--- a/drivers/power/reset/qcom-pon.c
++++ b/drivers/power/reset/qcom-pon.c
+@@ -6,8 +6,10 @@
+ #include <linux/io.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
++#include <linux/panic_notifier.h>
+ #include <linux/platform_device.h>
+ #include <linux/reboot.h>
+ #include <linux/reboot-mode.h>
+@@ -30,11 +32,16 @@
+ 	u32 baseaddr;
+ 	struct reboot_mode_driver reboot_mode;
+ 	struct notifier_block clear_nb;
++	struct notifier_block panic_nb;
+ 	long reason_shift;
+ 	u32 bootloader_magic;
+ 	void __iomem *imem_restart_reason;
+ };
+ 
++static DEFINE_MUTEX(qcom_pon_failsafe_lock);
++static struct qcom_pon *qcom_pon_failsafe;
++static bool boot_failsafe_armed = true;
++
+ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
+ 				    unsigned int magic)
+ {
+@@ -70,6 +77,68 @@
+ 	return NOTIFY_DONE;
+ }
+ 
++static int qcom_pon_panic_notify(struct notifier_block *nb,
++				 unsigned long event, void *data)
++{
++	struct qcom_pon *pon = container_of(nb, struct qcom_pon, panic_nb);
++
++	(void)event;
++	(void)data;
++	/* Only atomic-safe MMIO write; never call sleeping SPMI regmap in panic context. */
++	if (pon->imem_restart_reason && pon->bootloader_magic)
++		writel(QCOM_RESTART_REASON_BOOTLOADER, pon->imem_restart_reason);
++	return NOTIFY_DONE;
++}
++
++static void qcom_pon_failsafe_cleanup(void *data)
++{
++	struct qcom_pon *pon = data;
++
++	atomic_notifier_chain_unregister(&panic_notifier_list, &pon->panic_nb);
++	mutex_lock(&qcom_pon_failsafe_lock);
++	if (qcom_pon_failsafe == pon)
++		qcom_pon_failsafe = NULL;
++	mutex_unlock(&qcom_pon_failsafe_lock);
++}
++
++static int qcom_pon_failsafe_param_set(const char *val,
++				       const struct kernel_param *kp)
++{
++	bool armed;
++	int ret;
++
++	(void)kp;
++	ret = kstrtobool(val, &armed);
++	if (ret)
++		return ret;
++
++	mutex_lock(&qcom_pon_failsafe_lock);
++	boot_failsafe_armed = armed;
++	if (qcom_pon_failsafe && qcom_pon_failsafe->bootloader_magic) {
++		ret = qcom_pon_reboot_mode_write(
++			&qcom_pon_failsafe->reboot_mode,
++			armed ? qcom_pon_failsafe->bootloader_magic : 0);
++	}
++	mutex_unlock(&qcom_pon_failsafe_lock);
++	return ret;
++}
++
++static int qcom_pon_failsafe_param_get(char *buffer,
++				       const struct kernel_param *kp)
++{
++	(void)kp;
++	return sysfs_emit(buffer, "%d\n", boot_failsafe_armed ? 1 : 0);
++}
++
++static const struct kernel_param_ops qcom_pon_failsafe_ops = {
++	.set = qcom_pon_failsafe_param_set,
++	.get = qcom_pon_failsafe_param_get,
++};
++module_param_cb(boot_failsafe_armed, &qcom_pon_failsafe_ops,
++		&boot_failsafe_armed, 0644);
++MODULE_PARM_DESC(boot_failsafe_armed,
++		 "Arm bootloader crash failsafe (0 clears PMIC/OCIMEM after boot)");
++
+ static int qcom_pon_probe(struct platform_device *pdev)
+ {
+ 	struct qcom_pon *pon;
+@@ -113,13 +182,20 @@
+ 			pon->clear_nb.notifier_call = qcom_pon_clear_reboot_notify;
+ 			pon->clear_nb.priority = 128;
+ 			devm_register_reboot_notifier(&pdev->dev, &pon->clear_nb);
++			pon->panic_nb.notifier_call = qcom_pon_panic_notify;
++			atomic_notifier_chain_register(&panic_notifier_list,
++						       &pon->panic_nb);
++			mutex_lock(&qcom_pon_failsafe_lock);
++			qcom_pon_failsafe = pon;
++			mutex_unlock(&qcom_pon_failsafe_lock);
++			devm_add_action_or_reset(&pdev->dev,
++						 qcom_pon_failsafe_cleanup, pon);
+ 			/* Pre-arm PMIC PON_SOFT_RB_SPARE as crash failsafe; graceful
+-			 * reboot clears it via clear_nb before reboot_mode_notify runs.
++			 * reboot or post-boot disarm (boot_failsafe_armed=0) clears it.
+ 			 */
+-			regmap_update_bits(pon->regmap,
+-					   pon->baseaddr + PON_SOFT_RB_SPARE,
+-					   GENMASK(7, pon->reason_shift),
+-					   pon->bootloader_magic << pon->reason_shift);
++			if (boot_failsafe_armed)
++				qcom_pon_reboot_mode_write(&pon->reboot_mode,
++							   pon->bootloader_magic);
+ 		}
+ 	}
+ 
