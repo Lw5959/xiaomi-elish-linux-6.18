@@ -126,8 +126,10 @@ while true; do
     echo cubic > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true
     tune_wifi_netdev wlan0
     tune_wifi_netdev p2p0
-    # 首次设置完成并息屏后再补齐尚未 speed 编译的系统界面；已为 speed 时直接跳过，
-    # 避免在 ZygiskNext/LSPosed dex2oat hook 下每次重启反复触发 440 MB 后台重编译（HyperOS 4 桌面为原生进程无 dex）。
+    # 首次设置完成并息屏后再补齐常驻系统界面的 speed 编译；已为 speed 时直接跳过，
+    # 避免在 ZygiskNext/LSPosed dex2oat hook 下每次重启反复触发后台重编译（HyperOS 4 桌面为原生进程无 dex）。
+    # 注意：com.android.settings 为用户按需冷启动应用，强制 -m speed 会删除 .art App Image 并膨胀至 ~102 MB，
+    # 拖慢冷启动类加载；因此仅对常驻进程保留 -m speed，并把已误编为 [status=speed] 的 Settings 恢复为 speed-profile。
     (
       while true; do
         sleep 15
@@ -137,7 +139,7 @@ while true; do
           break
         fi
       done
-      for pkg in com.android.systemui com.android.settings miui.systemui.plugin com.miui.miwallpaper; do
+      for pkg in com.android.systemui miui.systemui.plugin com.miui.miwallpaper; do
         bl_now=$(cat /sys/class/backlight/ktz8866-backlight/bl_power 2>/dev/null)
         [ -n "$bl_now" ] && [ "$bl_now" != "0" ] || break
         if /system/bin/nsenter -t 1 -m -- /system/bin/dumpsys package "$pkg" 2>/dev/null | grep -q 'status=speed'; then
@@ -145,6 +147,11 @@ while true; do
         fi
         /system/bin/nsenter -t 1 -m -- /system/bin/cmd package compile --primary-dex -m speed -p PRIORITY_BACKGROUND "$pkg" >/dev/null 2>&1 || logk "idle dexopt failed: $pkg"
       done
+      bl_now=$(cat /sys/class/backlight/ktz8866-backlight/bl_power 2>/dev/null)
+      if [ -n "$bl_now" ] && [ "$bl_now" != "0" ] &&
+         /system/bin/nsenter -t 1 -m -- /system/bin/dumpsys package com.android.settings 2>/dev/null | grep -q '\[status=speed\]'; then
+        /system/bin/nsenter -t 1 -m -- /system/bin/cmd package compile --primary-dex -m speed-profile -f -p PRIORITY_BACKGROUND com.android.settings >/dev/null 2>&1 || logk "idle dexopt speed-profile failed: com.android.settings"
+      fi
     ) &
     logk "locked SurfaceFlinger activeConfig=0 (120Hz), initialized fast animation/blur, disabled aicr, and tuned Wi-Fi (tx=off, rps=fe, cc=cubic, ps=off)"
   fi
