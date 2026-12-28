@@ -6,5 +6,8 @@ service elish618_facesvc /system/bin/sh /debug_ramdisk/elish618_facesvc.sh
     class late_start
     user system
     group system camera graphics
+    # 亮屏瞬间避免软件人脸 ONNX 推理抢占 SystemUI 锁屏渲染线程导致首次进锁屏卡顿。
+    priority 5
+    writepid /dev/cpuctl/background/cgroup.procs
     seclabel u:r:magisk:s0
     disabled

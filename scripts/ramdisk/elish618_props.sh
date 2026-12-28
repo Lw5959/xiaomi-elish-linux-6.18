@@ -131,6 +131,7 @@ if [ -x /debug_ramdisk/resetprop ]; then
     chmod 0666 /dev/ashmem 2>/dev/null || true
   fi
   elish_memory_props
+  elish_apply_vm_tuning
   /debug_ramdisk/resetprop persist.sys.enable_rescue false 2>/dev/null || true
   /debug_ramdisk/resetprop persist.device_config.configuration.disable_rescue_party true 2>/dev/null || true
   # 蓝牙音频强制走 AOSP 软件编码 (android.hardware.bluetooth.audio@2.0)，避免调用已剥离的高通 4.19 offload HAL
@@ -138,3 +139,13 @@ if [ -x /debug_ramdisk/resetprop ]; then
   /debug_ramdisk/resetprop ro.bluetooth.a2dp_offload.supported false 2>/dev/null || true
   logk "early-fs resetprop done (egl=$(getprop ro.hardware.egl) re=$(getprop debug.renderengine.backend) usb=$(getprop persist.sys.usb.config))"
 fi
+
+# SM8250 主线 CONFIG_UCLAMP_BUCKETS_COUNT=5（桶宽 204，A55 小核算力 284）。
+# 在 perf-hal 启动前将交互组基线 uclamp.min 设为 45（第 2 桶 408 > 284），
+# 将 display 合成组提至 uclamp.min=60（第 3 桶 612）与 shares=5120（与 top-app 同级），
+# 确保 SurfaceFlinger/RenderEngine/Composer3 在解锁拉起风暴与横竖屏旋转时不被后台进程抢占。
+for cg in top-app foreground foreground_window; do
+  [ -f "/dev/cpuctl/$cg/cpu.uclamp.min" ] && echo 45 > "/dev/cpuctl/$cg/cpu.uclamp.min" 2>/dev/null || true
+done
+[ -f /dev/cpuctl/display/cpu.uclamp.min ] && echo 60 > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null || true
+[ -f /dev/cpuctl/display/cpu.shares ] && echo 5120 > /dev/cpuctl/display/cpu.shares 2>/dev/null || true

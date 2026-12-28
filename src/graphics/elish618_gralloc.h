@@ -117,8 +117,9 @@ static inline int elish618_calc_layout(uint32_t width, uint32_t height,
 
     int32_t fmt = format;
     if (fmt == HAL_PF_IMPLEMENTATION_DEFINED) {
-        /* 相机直写或纯视频编码流走 NV12；带 GPU 渲染 (HW_RENDER，如屏幕录制 VirtualDisplay) 走 RGBA_8888 */
-        if ((usage & (1ULL << 17)) || ((usage & (1ULL << 16)) && !(usage & (1ULL << 9)))) {
+        /* 相机直写、硬件视频解码输出或纯视频编码流走 NV12；带 GPU 渲染 (HW_RENDER，如屏幕录制 VirtualDisplay) 走 RGBA_8888 */
+        if ((usage & (1ULL << 17)) ||
+            ((usage & ((1ULL << 16) | (1ULL << 22))) && !(usage & (1ULL << 9)))) {
             fmt = HAL_PF_YCBCR_420_888;
         } else {
             fmt = HAL_PF_RGBA_8888;
@@ -172,9 +173,22 @@ static inline int elish618_calc_layout(uint32_t width, uint32_t height,
         break;
     case HAL_PF_YCBCR_420_888:
     case HAL_PF_YCRCB_420_SP: {
-        uint32_t ah = e6_align_up(height, 2);
         out->fourcc = (fmt == HAL_PF_YCRCB_420_SP) ? E6_DRM_FORMAT_NV21 : E6_DRM_FORMAT_NV12;
         out->bpp = 1;
+        if (fmt == HAL_PF_YCBCR_420_888 && (usage & (1ULL << 22))) {
+            /* 硬件视频解码器输出：与主线 SM8250 Venus NV12 平面布局逐字节对齐，支持零拷贝 DMABUF 直出与 DPU/Turnip 采样 */
+            uint32_t y_sclines = e6_align_up(height, 32);
+            uint32_t uv_sclines = e6_align_up((height + 1) / 2, 16);
+            out->stride_px = e6_align_up(width, 128);
+            out->stride_bytes = out->stride_px;
+            out->uv_stride = out->stride_bytes;
+            out->uv_offset = out->stride_bytes * y_sclines;
+            uint64_t plane_total = (uint64_t)out->uv_offset +
+                                   (uint64_t)out->uv_stride * uv_sclines + 12288ULL;
+            out->total_size = (plane_total * layers + 4095ULL) & ~4095ULL;
+            return 0;
+        }
+        uint32_t ah = e6_align_up(height, 2);
         out->stride_px = e6_align_up(width, 64);
         out->stride_bytes = out->stride_px;
         out->uv_stride = out->stride_bytes;

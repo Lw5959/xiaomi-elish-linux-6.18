@@ -198,7 +198,9 @@ def build_overlay_cpio(
             ("lib32/audio.primary.kona.so",  "overlay.d/sbin/audio32.primary.kona.so", 0o100644),
             ("elish618_touch_settings.jar",  "overlay.d/sbin/elish618_touch_settings.jar", 0o100644),
             ("elish618_allocator",           "overlay.d/sbin/elish618_allocator", 0o100755),
+            ("elish618_bootctrl",            "overlay.d/sbin/elish618_bootctrl", 0o100755),
             ("elish618_composer3",           "overlay.d/sbin/elish618_composer3", 0o100755),
+            ("elish618_codec2",              "overlay.d/sbin/elish618_codec2", 0o100755),
             ("elish618_gatekeeper",          "overlay.d/sbin/elish618_gatekeeper", 0o100755),
             ("elish618_gpumem_bpf",          "overlay.d/sbin/elish618_gpumem_bpf", 0o100755),
             ("elish618_bluetooth",           "overlay.d/sbin/elish618_bluetooth", 0o100755),
@@ -221,6 +223,8 @@ def build_overlay_cpio(
             ("mapper5.xml", "vintf_mapper5_618.xml"),
             ("allocator.xml", "vintf_allocator_618.xml"),
             ("composer3.xml", "vintf_composer3_618.xml"),
+            ("codec2.xml", "vintf_codec2_618.xml"),
+            ("bootctrl.xml", "vintf_bootctrl_618.xml"),
         ):
             chunks.append(cpio_entry(f"overlay.d/sbin/{dst_name}", 0o100644, read_ramdisk_bytes("vintf", vxml), ino))
             ino += 1

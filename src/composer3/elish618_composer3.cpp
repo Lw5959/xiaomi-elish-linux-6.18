@@ -657,7 +657,8 @@ private:
         }
 
         std::lock_guard<std::mutex> dlk(g_drm.drm_mtx);
-        if (first_client == ordered.size() && ordered.size() <= g_drm.planes.size()) {
+        const size_t max_planes = g_drm.planes.size();
+        if (first_client == ordered.size() && ordered.size() <= max_planes) {
             if (g_drm.test_planes_unlocked(single_planes)) {
                 *out_planes = std::move(single_planes);
                 for (const LayerState* ls : ordered) out_layer_ids->push_back(ls->id);
@@ -665,11 +666,12 @@ private:
             }
         }
 
-        if (first_client == ordered.size()) return CompPlan::CLIENT_ONLY;
-        const size_t num_below = first_client;
-        const size_t num_above = ordered.size() - 1 - last_client;
-        if ((num_below + num_above) == 0 || (num_below + 1 + num_above) > g_drm.planes.size()) {
-            return CompPlan::CLIENT_ONLY;
+        // 所有层均可直出但总数超 8 平面或硬件检验未通过时，保留底层壁纸等走硬件平面、
+        // 将中间层合并进 clientTarget 降级 MIXED，而非直接退回全 CLIENT_ONLY。
+        if (first_client == ordered.size()) {
+            if (ordered.size() < 2 || max_planes < 2) return CompPlan::CLIENT_ONLY;
+            first_client = 1;
+            last_client = 1;
         }
 
         // 用已导入的全屏 clientTarget 槽位做 DRM ATOMIC_TEST_ONLY 占位校验，确保 DPU 带宽与 zpos 合法。
@@ -690,53 +692,100 @@ private:
         }
         if (probe_ct_fb == 0) return CompPlan::CLIENT_ONLY;
 
-        std::vector<DrmPlaneLayer> mixed_planes;
-        std::vector<int64_t> mixed_ids;
-        mixed_planes.reserve(num_below + 1 + num_above);
-        mixed_ids.reserve(num_below + 1 + num_above);
-        uint32_t zpos = 0;
-        for (size_t i = 0; i < first_client; i++) {
-            DrmPlaneLayer pl = single_planes[i];
-            pl.zpos = zpos++;
-            mixed_planes.push_back(pl);
-            mixed_ids.push_back(ordered[i]->id);
-        }
-        const int ct_idx = (int)mixed_planes.size();
-        DrmPlaneLayer ct_pl {};
-        ct_pl.fb_id = probe_ct_fb;
-        ct_pl.in_fence = -1;
-        ct_pl.src_x = 0;
-        ct_pl.src_y = 0;
-        ct_pl.src_w = (uint32_t)g_drm.width << 16;
-        ct_pl.src_h = (uint32_t)g_drm.height << 16;
-        ct_pl.crtc_x = 0;
-        ct_pl.crtc_y = 0;
-        ct_pl.crtc_w = (uint32_t)g_drm.width;
-        ct_pl.crtc_h = (uint32_t)g_drm.height;
-        ct_pl.zpos = zpos++;
-        ct_pl.alpha = 0xffff;
-        ct_pl.blend_mode = (num_below > 0) ? 0 : 2; // 下方有硬件层时按预乘 Alpha 叠加，否则覆盖
-        ct_pl.rotation = 1;
-        ct_pl.needs_vig = false;
-        mixed_planes.push_back(ct_pl);
-        mixed_ids.push_back(-1);
-        for (size_t i = last_client + 1; i < ordered.size(); i++) {
-            DrmPlaneLayer pl = single_planes[i];
-            pl.zpos = zpos++;
-            mixed_planes.push_back(pl);
-            mixed_ids.push_back(ordered[i]->id);
-        }
-        if (!g_drm.test_planes_unlocked(mixed_planes)) {
-            return CompPlan::CLIENT_ONLY;
+        size_t max_vig = 0;
+        for (const auto& p : g_drm.planes) {
+            if (p.has_yuv_scaler) max_vig++;
         }
 
-        *out_planes = std::move(mixed_planes);
-        *out_layer_ids = std::move(mixed_ids);
-        *out_ct_plane_idx = ct_idx;
-        for (size_t i = first_client; i <= last_client; i++) {
-            out_client_layer_ids->push_back(ordered[i]->id);
+        auto count_outside_vig = [&](size_t fc, size_t lc) -> size_t {
+            size_t cnt = 0;
+            for (size_t i = 0; i < fc; i++) {
+                if (single_planes[i].needs_vig) cnt++;
+            }
+            for (size_t i = lc + 1; i < ordered.size(); i++) {
+                if (single_planes[i].needs_vig) cnt++;
+            }
+            return cnt;
+        };
+
+        // 当过渡动画层数（如 9-10 层）超过 DPU 8 平面或 VIG 缩放平面上限时，
+        // 优先吸收上层过渡窗口/悬浮层进入 clientTarget，尽量保住底层全屏壁纸与顶栏直通 DPU。
+        size_t fc = first_client;
+        size_t lc = last_client;
+        for (int attempt = 0; attempt < 4; attempt++) {
+            while ((fc > 0 || lc + 1 < ordered.size()) &&
+                   ((fc + 1 + (ordered.size() - 1 - lc)) > max_planes ||
+                    count_outside_vig(fc, lc) > max_vig)) {
+                if (lc + 1 < ordered.size()) {
+                    lc++;
+                } else if (fc > 0) {
+                    fc--;
+                } else {
+                    break;
+                }
+            }
+            const size_t num_below = fc;
+            const size_t num_above = ordered.size() - 1 - lc;
+            if ((num_below + num_above) == 0 || (num_below + 1 + num_above) > max_planes) {
+                return CompPlan::CLIENT_ONLY;
+            }
+
+            std::vector<DrmPlaneLayer> mixed_planes;
+            std::vector<int64_t> mixed_ids;
+            mixed_planes.reserve(num_below + 1 + num_above);
+            mixed_ids.reserve(num_below + 1 + num_above);
+            uint32_t zpos = 0;
+            for (size_t i = 0; i < fc; i++) {
+                DrmPlaneLayer pl = single_planes[i];
+                pl.zpos = zpos++;
+                mixed_planes.push_back(pl);
+                mixed_ids.push_back(ordered[i]->id);
+            }
+            const int ct_idx = (int)mixed_planes.size();
+            DrmPlaneLayer ct_pl {};
+            ct_pl.fb_id = probe_ct_fb;
+            ct_pl.in_fence = -1;
+            ct_pl.src_x = 0;
+            ct_pl.src_y = 0;
+            ct_pl.src_w = (uint32_t)g_drm.width << 16;
+            ct_pl.src_h = (uint32_t)g_drm.height << 16;
+            ct_pl.crtc_x = 0;
+            ct_pl.crtc_y = 0;
+            ct_pl.crtc_w = (uint32_t)g_drm.width;
+            ct_pl.crtc_h = (uint32_t)g_drm.height;
+            ct_pl.zpos = zpos++;
+            ct_pl.alpha = 0xffff;
+            ct_pl.blend_mode = (num_below > 0) ? 0 : 2; // 下方有硬件层时按预乘 Alpha 叠加，否则覆盖
+            ct_pl.rotation = 1;
+            ct_pl.needs_vig = false;
+            mixed_planes.push_back(ct_pl);
+            mixed_ids.push_back(-1);
+            for (size_t i = lc + 1; i < ordered.size(); i++) {
+                DrmPlaneLayer pl = single_planes[i];
+                pl.zpos = zpos++;
+                mixed_planes.push_back(pl);
+                mixed_ids.push_back(ordered[i]->id);
+            }
+            if (g_drm.test_planes_unlocked(mixed_planes)) {
+                *out_planes = std::move(mixed_planes);
+                *out_layer_ids = std::move(mixed_ids);
+                *out_ct_plane_idx = ct_idx;
+                for (size_t i = fc; i <= lc; i++) {
+                    out_client_layer_ids->push_back(ordered[i]->id);
+                }
+                return CompPlan::MIXED;
+            }
+
+            // 硬件校验未通过时收窄硬件平面数（第 3 次直接退到仅保留底层壁纸 + clientTarget），最多 4 次试探。
+            if (lc + 1 < ordered.size()) {
+                lc = (attempt >= 2) ? (ordered.size() - 1) : (lc + 1);
+            } else if (fc > 0) {
+                fc--;
+            } else {
+                break;
+            }
         }
-        return CompPlan::MIXED;
+        return CompPlan::CLIENT_ONLY;
     }
 
     void present(std::vector<comp3::CommandResultPayload>* results) {

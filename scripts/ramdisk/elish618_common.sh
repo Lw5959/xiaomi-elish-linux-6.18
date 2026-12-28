@@ -4,7 +4,12 @@ elish_prop() {
   /debug_ramdisk/resetprop "$@" 2>/dev/null || true
 }
 
+if [ "${ELISH_COMMON_FUNCS_ONLY:-0}" != "1" ]; then
+elish_prop debug.stagefright.ccodec 4
 elish_prop debug.stagefright.c2inputsurface -1
+# Android 17 在 ro.vendor.api_level<=202403 时默认回落 hidl，显式切至 aidl 以同时发现
+# 主线 Venus 硬件解码服务 (default) 与软件编解码服务 (software) 的 AIDL V2 实例。
+elish_prop media.c2.hal.selection aidl
 # 与主声卡单混音端口一致，避免普通媒体再请求独立的深缓冲输出。
 elish_prop audio.deep_buffer.media false
 elish_prop ro.hardware.egl angle
@@ -37,10 +42,22 @@ elish_prop ro.surface_flinger.protected_contents false
 elish_prop ro.surface_flinger.use_color_management false
 elish_prop ro.surface_flinger.use_content_detection_for_refresh_rate false
 elish_prop ro.surface_flinger.enable_frame_rate_override false
+elish_prop ro.surface_flinger.refresh_rate_switching false
+# 解除 Android 15-17 默认将游戏限制在 60fps 的框架覆写，以及澎湃 SmartPower/MiMotion/视频动态降帧策略，
+# 确保单 120Hz 面板下全部应用、游戏与横竖屏转场全程运行在 120Hz。
+elish_prop ro.surface_flinger.game_default_frame_rate_override 120
+elish_prop debug.graphics.game_default_frame_rate.disabled true
+elish_prop -n persist.graphics.game_default_frame_rate.disabled true
 elish_prop ro.surface_flinger.set_touch_timer_ms 0
 elish_prop ro.surface_flinger.set_idle_timer_ms 0
 elish_prop vendor.display.enable_optimize_refresh 0
-elish_prop persist.sys.smartpower.limit.normal.max.refresh.rate.enable false
+elish_prop vendor.display.disable_dynamic_sf_idle 1
+elish_prop -n persist.sys.smartpower.display.enable false
+elish_prop -n persist.sys.smartpower.limit.normal.max.refresh.rate.enable false
+elish_prop -n persist.vendor.video.dfps false
+elish_prop -n persist.vendor.video.dfps.level 120
+elish_prop ro.vendor.mi_sf.tp_idle_45hz false
+elish_prop ro.vendor.mi_sf.new_dynamic_refresh_rate false
 elish_prop debug.sf.enable_advanced_sf_phase_offset 0
 elish_prop debug.sf.enable_gl_backpressure 0
 # 开启原生 HWC presentFence 背压，防止单帧超时触发连续多帧 EBUSY 锁步滞后。
@@ -86,10 +103,11 @@ for tx_filter in persist.wm.debug.sc.tx.log_match_call persist.wm.debug.sc.tx.lo
 done
 elish_prop persist.sys.wm.debug.sc.tx.dog_fooding false
 
-# 桌面模糊、动画和渲染缓存。
+# 桌面模糊、动画和渲染缓存；单 120Hz 非 LTPO 屏关闭 MiMotion 避免转场/应用被降帧至 60/30Hz。
 elish_prop --delete debug.sysui.screenshot_blur
 elish_prop ro.miui.support_prune false
-elish_prop ro.display.mimotion true
+elish_prop ro.display.mimotion false
+elish_prop ro.display.mimotion2 false
 elish_prop persist.sys.computility.version 2025
 elish_prop persist.sys.computility.cpulevel 6
 elish_prop persist.sys.computility.gpulevel 6
@@ -111,6 +129,7 @@ elish_prop persist.sys.stability.scout.enable false
 elish_prop persist.sys.stability.litescout.enable false
 elish_prop persist.sys.stability.scout.check_frozen false
 elish_prop persist.sys.sysrqOnAnr_D_state false
+fi
 
 # 文件系统挂载阶段可能刚刚加载 ashmem，按当前节点选择实现。
 elish_memory_props() {
@@ -121,4 +140,38 @@ elish_memory_props() {
     elish_prop sys.use_memfd 1
     elish_prop persist.sys.use_memfd true
   fi
+  # 关闭 6.18 不支持的 4.19 Mimd 内存控制节点（避免首次解锁拉起数十进程时频繁 ENOENT 报错），
+  # 关闭解锁初期强制内存压缩风暴，并将框架启动期 swappiness 同步压至 10。
+  elish_prop -n persist.sys.mimd.reclaim.enable false
+  elish_prop -n persist.sys.use_boot_compact false
+  elish_prop -n sys.mem.swappiness_on_launcher 10
+  elish_prop -n sys.mem.swappiness_on_start 10
+}
+
+# 平衡 6GB RAM 的透明大页、kswapd 水位与 MGLRU 换页策略：
+# - THP 设为 madvise 且关闭 defrag，避免主线 CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS=y 引发大量 2MB 大页分配、
+#   kcompactd 数 GB 搬移与 allocstall 卡顿，从而消除文件页过度淘汰与重缺页；
+# - swappiness=10（含非冻结 memcg）在 MGLRU 回收权重下优先回收干净文件缓存，避免可用内存仍 >2GB 时
+#   将 SystemUI/桌面/SF 压入 ZRAM，同时保留真正高压下的 ZRAM 兜底能力；
+# - min_free_kbytes=32768 + watermark_scale_factor=100 保留 ~147MB 异步空闲水位，既覆盖 49MB Gralloc 三缓冲，
+#   又不触发过度扫描；min_ttl_ms=5000 保护最近 5 秒活跃工作集免受抖动淘汰。
+elish_apply_vm_tuning() {
+  echo madvise > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
+  echo never > /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null || true
+  echo 0 > /sys/kernel/mm/transparent_hugepage/khugepaged/defrag 2>/dev/null || true
+  echo 0 > /proc/sys/vm/watermark_boost_factor 2>/dev/null || true
+  echo 32768 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
+  echo 100 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
+  echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
+  echo 10 > /proc/sys/vm/swappiness 2>/dev/null || true
+  echo 5000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
+  for mswp in /dev/memcg/memory.swappiness \
+              /dev/memcg/system/memory.swappiness \
+              /dev/memcg/apps/memory.swappiness \
+              /dev/memcg/game/memory.swappiness \
+              /dev/memcg/camera/memory.swappiness \
+              /dev/memcg/protected-app/memory.swappiness \
+              /dev/memcg/protect_memcg_*/memory.swappiness; do
+    [ -f "$mswp" ] && echo 10 > "$mswp" 2>/dev/null || true
+  done
 }

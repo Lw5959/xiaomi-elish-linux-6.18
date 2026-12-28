@@ -6,6 +6,28 @@ case "$(uname -r)" in
   *) exit 0 ;;
 esac
 
+if [ "$1" = "--mount-apex-codec2" ]; then
+  # 在 APEX 挂载完成后、class hal 启动前，经 overlayfs 将 elish618_codec2 暴露到
+  # /apex/com.android.media.swcodec/bin/，复用官方 com.android.media.swcodec linker 命名空间
+  # （同时可加载 swcodec APEX 共享库与 sphal 中的 /vendor/lib64/hw/mapper.elish618.so）。
+  if [ -x /debug_ramdisk/elish618_codec2 ] && [ -d /apex/com.android.media.swcodec/bin ] &&
+     [ ! -x /apex/com.android.media.swcodec/bin/elish618_codec2 ]; then
+    mkdir -p /dev/elish618_ov/c2bin_u /dev/elish618_ov/c2bin_w
+    cp /debug_ramdisk/elish618_codec2 /dev/elish618_ov/c2bin_u/elish618_codec2
+    chmod 0755 /dev/elish618_ov/c2bin_u /dev/elish618_ov/c2bin_w /dev/elish618_ov/c2bin_u/elish618_codec2
+    chcon u:object_r:system_file:s0 /dev/elish618_ov/c2bin_u/elish618_codec2 2>/dev/null || true
+    if mount -t overlay overlay \
+         -o lowerdir=/apex/com.android.media.swcodec/bin,upperdir=/dev/elish618_ov/c2bin_u,workdir=/dev/elish618_ov/c2bin_w \
+         /apex/com.android.media.swcodec/bin 2>/dev/kmsg; then
+      chmod 0755 /apex/com.android.media.swcodec/bin 2>/dev/null || true
+      logk "overlayfs mounted /apex/com.android.media.swcodec/bin (elish618_codec2)"
+    else
+      logk "overlayfs /apex/com.android.media.swcodec/bin failed"
+    fi
+  fi
+  exit 0
+fi
+
 echo 0 > /sys/fs/selinux/enforce 2>/dev/null || setenforce 0 2>/dev/null || true
 
 # 挂载 tracefs 供 SurfaceFlinger / libhwui / SystemUI 帧调度无锁打点，消除打开失败的系统调用开销
@@ -17,8 +39,8 @@ chmod 0755 /sys/kernel/tracing 2>/dev/null || true
 chmod 0666 /sys/kernel/tracing/trace_marker 2>/dev/null || true
 
 boot_mode=$(getprop ro.bootmode)
-# Android 17 的默认 PATH 未包含 Magisk 实际部署的目录，Root 版在 zygote 启动前补齐。
-if [ ! -f /debug_ramdisk/elish618_noroot.sh ] && [ -x /debug_ramdisk/su ]; then
+# Android 17 的默认 PATH 未包含 Magisk 实际部署的目录，仅 Magisk Root 版在 zygote 启动前补齐。
+if [ ! -f /debug_ramdisk/elish618_noroot.sh ] && [ ! -f /debug_ramdisk/elish618_ksu.sh ] && [ -x /debug_ramdisk/su ]; then
   setprop ro.elish618.magisk_base_path "$PATH" 2>/dev/kmsg || true
 fi
 
@@ -50,15 +72,13 @@ if [ -f /debug_ramdisk/vintf_composer3_618.xml ] && [ -f /vendor/etc/vintf/manif
   mount -o bind /debug_ramdisk/vintf_composer3_618.xml /vendor/etc/vintf/manifest/vendor.qti.hardware.display.composer-service.xml 2>/dev/kmsg && \
     logk "bind-mounted AIDL IComposer3 V3 manifest"
 fi
-
-# 图形 HAL 二进制覆盖（兼容任何按原厂路径拉起的触发器）
-if [ -x /debug_ramdisk/elish618_allocator ] && [ -f /vendor/bin/hw/vendor.qti.hardware.display.allocator-service ]; then
-  mount -o bind /debug_ramdisk/elish618_allocator /vendor/bin/hw/vendor.qti.hardware.display.allocator-service 2>/dev/kmsg && \
-    logk "bind-mounted elish618_allocator"
+if [ -f /debug_ramdisk/vintf_codec2_618.xml ] && [ -f /vendor/etc/vintf/manifest/c2_manifest_vendor.xml ]; then
+  mount -o bind /debug_ramdisk/vintf_codec2_618.xml /vendor/etc/vintf/manifest/c2_manifest_vendor.xml 2>/dev/kmsg && \
+    logk "bind-mounted AIDL Codec2 V2 (Venus V4L2) manifest"
 fi
-if [ -x /debug_ramdisk/elish618_composer3 ] && [ -f /vendor/bin/hw/vendor.qti.hardware.display.composer-service ]; then
-  mount -o bind /debug_ramdisk/elish618_composer3 /vendor/bin/hw/vendor.qti.hardware.display.composer-service 2>/dev/kmsg && \
-    logk "bind-mounted elish618_composer3"
+if [ -f /debug_ramdisk/vintf_bootctrl_618.xml ] && [ -f /vendor/etc/vintf/manifest/android.hardware.boot@1.1.xml ]; then
+  mount -o bind /debug_ramdisk/vintf_bootctrl_618.xml /vendor/etc/vintf/manifest/android.hardware.boot@1.1.xml 2>/dev/kmsg && \
+    logk "bind-mounted AIDL IBootControl V1 + HIDL 1.1 manifest"
 fi
 
 # 通过内存 overlayfs 将 Turnip Vulkan 与 32/64 位 mapper.elish618.so 注入 /vendor/lib[64]/hw
@@ -67,20 +87,22 @@ umask 022
 mkdir -p /dev/elish618_ov
 # K81A 的启动、返回、滑动和拖动仍请求 4.19 的 sched_boost。只替换已核对的原厂表。
 # 拖动与惯性滑动是不同提示；拖动原本没有超时，增加上限避免应用异常退出后保持提示。
+# 主线 CONFIG_UCLAMP_BUCKETS_COUNT=5（桶宽 204，A55 小核算力 284），原 30%（307）向下取整到 204 仍落小核；
+# 改为 60%（614 -> 落入第 3 桶 612）使启动、返回与滑动提示真正把前景线程推上大核高频。
 perf_config=/vendor/etc/perf/perfboostsconfig.xml
 perf_overlay=/dev/elish618_ov/perfboostsconfig.xml
 if [ ! -e /proc/sys/kernel/sched_boost ] &&
    [ "$(sha256sum "$perf_config" | cut -d' ' -f1)" = abe9dab1f421553dda6e95db07b377127aacdcc4664f017065a36e07aa0d95a6 ]; then
-  if sed -E '/Id="0x0000108[12]" Type="1" Enable="true" .*Target="kona"/,/\/>/s/0x40C00000, 0x1,/0x40CAC000, 30,/g;
+  if sed -E '/Id="0x0000108[12]" Type="1" Enable="true" .*Target="kona"/,/\/>/s/0x40C00000, 0x1,/0x40CAC000, 60,/g;
               /Id="0x0000108[07]" Type="[124]" Enable="true" .*Target="kona" Fps=/,/\/>/ {
                 s/Timeout="0"/Timeout="1500"/
-                s/0x40C00000, (0x)?2,/0x40CAC000, 30,/g
+                s/0x40C00000, (0x)?2,/0x40CAC000, 60,/g
               }' \
        "$perf_config" > "$perf_overlay" &&
-     [ "$(grep -c '0x40CAC000, 30,' "$perf_overlay")" = 18 ] &&
+     [ "$(grep -c '0x40CAC000, 60,' "$perf_overlay")" = 18 ] &&
      chcon u:object_r:vendor_configs_file:s0 "$perf_overlay" &&
      mount -o bind "$perf_overlay" "$perf_config"; then
-    logk "using scoped top-app uclamp hints for launch, resume and scrolling"
+    logk "using scoped top-app uclamp=60 hints for launch, resume and scrolling"
   else
     logk "perf hint overlay unavailable, retaining vendor configuration"
   fi
@@ -93,6 +115,33 @@ fi
 mount -t tmpfs -o mode=0755 tmpfs /dev/elish618_ov 2>/dev/kmsg || true
 mkdir -p /dev/elish618_ov/hw64_u /dev/elish618_ov/hw64_w /dev/elish618_ov/hw32_u /dev/elish618_ov/hw32_w
 chmod 0755 /dev/elish618_ov /dev/elish618_ov/hw64_u /dev/elish618_ov/hw64_w /dev/elish618_ov/hw32_u /dev/elish618_ov/hw32_w
+
+# 经 /vendor/bin/hw overlayfs 暴露 elish618_bootctrl（复用 vendor linker 命名空间加载 libboot_control_qti.so），
+# 图形 HAL bind-mount 必须在其后执行，避免被 /vendor/bin/hw 叠加层遮蔽。
+if [ -x /debug_ramdisk/elish618_bootctrl ] && [ -d /vendor/bin/hw ]; then
+  mkdir -p /dev/elish618_ov/vbinhw_u /dev/elish618_ov/vbinhw_w
+  cp /debug_ramdisk/elish618_bootctrl /dev/elish618_ov/vbinhw_u/elish618_bootctrl
+  chmod 0755 /dev/elish618_ov/vbinhw_u /dev/elish618_ov/vbinhw_w /dev/elish618_ov/vbinhw_u/elish618_bootctrl
+  chcon u:object_r:vendor_file:s0 /dev/elish618_ov/vbinhw_u/elish618_bootctrl 2>/dev/null || true
+  if mount -t overlay overlay \
+       -o lowerdir=/vendor/bin/hw,upperdir=/dev/elish618_ov/vbinhw_u,workdir=/dev/elish618_ov/vbinhw_w \
+       /vendor/bin/hw 2>/dev/kmsg; then
+    chmod 0755 /vendor/bin/hw 2>/dev/null || true
+    logk "overlayfs mounted /vendor/bin/hw (elish618_bootctrl)"
+  else
+    logk "overlayfs /vendor/bin/hw failed"
+  fi
+fi
+
+# 图形 HAL 二进制覆盖（兼容任何按原厂路径拉起的触发器）
+if [ -x /debug_ramdisk/elish618_allocator ] && [ -f /vendor/bin/hw/vendor.qti.hardware.display.allocator-service ]; then
+  mount -o bind /debug_ramdisk/elish618_allocator /vendor/bin/hw/vendor.qti.hardware.display.allocator-service 2>/dev/kmsg && \
+    logk "bind-mounted elish618_allocator"
+fi
+if [ -x /debug_ramdisk/elish618_composer3 ] && [ -f /vendor/bin/hw/vendor.qti.hardware.display.composer-service ]; then
+  mount -o bind /debug_ramdisk/elish618_composer3 /vendor/bin/hw/vendor.qti.hardware.display.composer-service 2>/dev/kmsg && \
+    logk "bind-mounted elish618_composer3"
+fi
 
 # 原厂 charger 直接打开 panel0-backlight/brightness。充电模式结束后撤销别名。
 charger_class_alias() {
@@ -111,6 +160,8 @@ charger_class_alias() {
 }
 
 if [ "$boot_mode" = charger ]; then
+  # 离线充电模式下不会触发 sys.boot_completed，立即解除 PON 故障安全快启锁存，防止拔电或低电掉电后误入 Fastboot。
+  echo 0 > /sys/module/qcom_pon/parameters/boot_failsafe_armed 2>/dev/null || true
   # 本机从 s2idle 返回会丢失外设状态。由 charger 自己熄灭背光，按电源键再显示电量。
   /debug_ramdisk/resetprop ro.charger.enable_suspend 0
   /debug_ramdisk/resetprop ro.charger_mode_autoboot 0
@@ -205,9 +256,10 @@ for vf in \
   /vendor/etc/vintf/manifest/*vsimapp*.xml \
   /vendor/etc/vintf/manifest/*sensor.communicate*.xml \
   /vendor/etc/vintf/manifest/*tetheroffload*.xml; do
-  # 与上面的 Android feature 同步保留原厂 HAL 声明。
+  # 与上面的 Android feature 同步保留原厂 HAL 与自研 AIDL Codec2 声明。
   case "$vf" in
     *fingerprint*.xml|*fpc*.xml|*mtdservice*.xml) [ ! -f /debug_ramdisk/elish_fpc.ko ] || continue ;;
+    *c2*.xml) [ ! -f /debug_ramdisk/vintf_codec2_618.xml ] || continue ;;
   esac
   [ -f "$vf" ] && mount -o bind /dev/elish618_ov/empty_vintf.xml "$vf" 2>/dev/kmsg || true
 done
@@ -329,13 +381,17 @@ if [ -x /debug_ramdisk/elish618_gpumem_bpf ] && [ -f /system_ext/lib64/liboemnet
   fi
 fi
 
-# 提前抬高 kswapd 空闲页水位（64MB 基线 + 3% 异步回收窗口），关闭 zram 多页预读并保护 1s 活跃工作集，
-# 根除 49MB 三缓冲 Gralloc 分配落入同步直接回收与切换时的工作集 refault 抖动。
+# 在 zygote 启动前关闭全局 THP 自动分配并配置平衡的 kswapd 水位与 MGLRU 换页策略，
+# 避免 2MB 大页整理与 allocstall，并防止首次解锁 2GB 空闲时误把系统 UI/桌面压入 ZRAM。
+echo madvise > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
+echo never > /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null || true
+echo 0 > /sys/kernel/mm/transparent_hugepage/khugepaged/defrag 2>/dev/null || true
 echo 0 > /proc/sys/vm/watermark_boost_factor 2>/dev/null || true
-echo 65536 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
-echo 300 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
+echo 32768 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
+echo 100 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
 echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
-echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
+echo 10 > /proc/sys/vm/swappiness 2>/dev/null || true
+echo 5000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
 # 正常开机时避免早期 USB 控制器自动挂起。
 if [ "$boot_mode" != charger ]; then
   for udev in /sys/bus/platform/devices/*a600000*/power/control /sys/class/udc/*/device/power/control; do
@@ -348,5 +404,6 @@ chmod 0666 /dev/media* /dev/video* /dev/v4l-subdev* /dev/snd/* /sys/class/leds/*
 if [ -x /debug_ramdisk/resetprop ]; then
   . /debug_ramdisk/elish618_common.sh
   elish_memory_props
+  elish_apply_vm_tuning
   logk "applied ANGLE + Turnip Vulkan 120Hz graphics properties"
 fi

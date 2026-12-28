@@ -85,22 +85,14 @@ while true; do
       /system/bin/nsenter -t 1 -m -- /system/bin/cmd display set-brightness 0.5 2>/dev/null || true
       touch /data/system/.elish618_anim_init_v7 2>/dev/null || true
     fi
-    # 覆盖原厂 init.rc on property:sys.boot_completed=1 写回的 watermark_scale_factor=1 与低频保底
-    echo 0 > /proc/sys/vm/watermark_boost_factor 2>/dev/null || true
-    echo 65536 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
-    echo 300 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
-    echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
-    echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
+    # 覆盖原厂 init.rc 写回的 watermark_scale_factor=1/384、swappiness=100 与低频保底
+    elish_apply_vm_tuning
     apply_perf_floors active
     SCREEN_PERF_STATE="active"
     chmod 0666 /dev/media* /dev/video* /dev/v4l-subdev* /dev/snd/* /sys/class/leds/*/brightness /sys/class/leds/*/max_brightness 2>/dev/null || true
     (
       sleep 5
-      echo 0 > /proc/sys/vm/watermark_boost_factor 2>/dev/null || true
-      echo 65536 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
-      echo 300 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
-      echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
-      echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
+      elish_apply_vm_tuning
       if [ "$(cat /sys/class/backlight/ktz8866-backlight/bl_power 2>/dev/null)" = 0 ]; then
         apply_perf_floors active
       fi
@@ -145,7 +137,7 @@ while true; do
           break
         fi
       done
-      for pkg in com.android.systemui com.android.settings miui.systemui.plugin; do
+      for pkg in com.android.systemui com.android.settings miui.systemui.plugin com.miui.miwallpaper; do
         bl_now=$(cat /sys/class/backlight/ktz8866-backlight/bl_power 2>/dev/null)
         [ -n "$bl_now" ] && [ "$bl_now" != "0" ] || break
         if /system/bin/nsenter -t 1 -m -- /system/bin/dumpsys package "$pkg" 2>/dev/null | grep -q 'status=speed'; then
@@ -156,13 +148,25 @@ while true; do
     ) &
     logk "locked SurfaceFlinger activeConfig=0 (120Hz), initialized fast animation/blur, disabled aicr, and tuned Wi-Fi (tx=off, rps=fe, cc=cubic, ps=off)"
   fi
-  # 常驻守护 kswapd 空闲页水位 (防 Mimd/SmartPower 改回 1 触发 1.4s Gralloc 同步回收卡顿) 并随屏幕开关切换 CPU/GPU/UFS 保底频率
+  # 开机早期即刻守护 THP、内存水位与 swappiness，防止 vendor.watermark_scale_factor=384 或 init.rc swappiness=100 诱发解锁换页风暴。
+  [ "$(cat /proc/sys/vm/watermark_scale_factor 2>/dev/null)" != "100" ] && echo 100 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
+  [ "$(cat /proc/sys/vm/min_free_kbytes 2>/dev/null)" != "32768" ] && echo 32768 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
+  [ "$(cat /proc/sys/vm/page-cluster 2>/dev/null)" != "0" ] && echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
+  [ "$(cat /proc/sys/vm/swappiness 2>/dev/null)" != "10" ] && elish_apply_vm_tuning
+  case "$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null)" in
+    *"[madvise]"*) ;;
+    *) elish_apply_vm_tuning ;;
+  esac
+  [ "$(cat /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null)" != "5000" ] && echo 5000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
+  # 常驻守护拥塞控制、uclamp 保底并随屏幕开关切换 CPU/GPU/UFS 保底频率
   if [ "$BOOT_TUNED" -eq 1 ]; then
-    [ "$(cat /proc/sys/vm/watermark_scale_factor 2>/dev/null)" != "300" ] && echo 300 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
-    [ "$(cat /proc/sys/vm/min_free_kbytes 2>/dev/null)" != "65536" ] && echo 65536 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
-    [ "$(cat /proc/sys/vm/page-cluster 2>/dev/null)" != "0" ] && echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
-    [ "$(cat /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null)" != "1000" ] && echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
     [ "$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null)" != "cubic" ] && echo cubic > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true
+    for cg in top-app foreground foreground_window; do
+      ucf="/dev/cpuctl/$cg/cpu.uclamp.min"
+      [ -f "$ucf" ] && [ "$(cat "$ucf" 2>/dev/null)" = "0.00" ] && echo 45 > "$ucf" 2>/dev/null || true
+    done
+    [ -f /dev/cpuctl/display/cpu.uclamp.min ] && [ "$(cat /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null)" != "60.00" ] && echo 60 > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null || true
+    [ -f /dev/cpuctl/display/cpu.shares ] && [ "$(cat /dev/cpuctl/display/cpu.shares 2>/dev/null)" != "5120" ] && echo 5120 > /dev/cpuctl/display/cpu.shares 2>/dev/null || true
     blp=$(cat /sys/class/backlight/ktz8866-backlight/bl_power 2>/dev/null)
     if [ "$blp" = "0" ] && [ "$SCREEN_PERF_STATE" != "active" ]; then
       apply_perf_floors active

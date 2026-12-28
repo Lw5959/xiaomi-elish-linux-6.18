@@ -408,8 +408,19 @@ apply_perf_floors() {
     for udf in /sys/class/devfreq/*ufshc*; do
       [ -d "$udf" ] && echo 300000000 > "$udf/min_freq" 2>/dev/null || true
     done
+    # 交互组保持 uclamp.min=45（桶 2=408 > A55 算力 284），display 组保持 uclamp.min=60（桶 3=612）与 shares=5120；
+    # 息屏时不归零，确保锁屏亮屏首帧即享大核（空闲 CPU 仍正常进入 s2idle）。
+    for cg in top-app foreground foreground_window; do
+      [ -f "/dev/cpuctl/$cg/cpu.uclamp.min" ] && echo 45 > "/dev/cpuctl/$cg/cpu.uclamp.min" 2>/dev/null || true
+    done
+    [ -f /dev/cpuctl/display/cpu.uclamp.min ] && echo 60 > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null || true
+    [ -f /dev/cpuctl/display/cpu.shares ] && echo 5120 > /dev/cpuctl/display/cpu.shares 2>/dev/null || true
   fi
 }
+ELISH_COMMON_FUNCS_ONLY=1
+. /debug_ramdisk/elish618_common.sh
+unset ELISH_COMMON_FUNCS_ONLY
+elish_apply_vm_tuning
 apply_perf_floors active
 
 # 加载 NT36523 SPI 电容触控模块（严格等待 elish618_composer3 完成 1->0->1 双通道 DSI 复位亮屏后再加载，防止冲掉 TDDI SRAM 固件）

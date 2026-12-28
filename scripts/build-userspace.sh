@@ -107,12 +107,18 @@ echo "==> 相机 HAL 和 JNI 兼容层"
   -llog -ldl -lc \
   -o "${GFX_OUT}/lib64/libcameraopt_jni.so"
 
-echo "==> 图形缓冲区分配服务"
+echo "==> 图形缓冲区分配与 A/B 槽位控制服务"
 "${CLANG64}" -O2 -fPIE -pie \
   src/graphics/elish618_allocator.c \
   -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined \
   -lbinder_ndk -llog -ldl -lc \
   -o "${GFX_OUT}/elish618_allocator"
+
+"${CLANG64}" -O2 -fPIE -pie -Wall -Wextra -Werror \
+  src/bootctrl/elish618_bootctrl.c \
+  -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined \
+  -lbinder_ndk -llog -ldl -lc \
+  -o "${GFX_OUT}/elish618_bootctrl"
 
 echo "==> 主线温区只读上报服务"
 "${CLANGXX64}" -std=c++20 -O2 -fPIE -pie -static-libstdc++ -Wl,-s \
@@ -136,6 +142,31 @@ echo "==> Composer3 显示服务"
   -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined \
   -lbinder_ndk -llog -lm -ldl -lc \
   -o "${GFX_OUT}/elish618_composer3"
+
+echo "==> Venus V4L2 Codec2 硬件视频解码服务"
+SWCODEC_LIBS="${SYSROOT_LIBS}/swcodec"
+mkdir -p build/codec2-libcxx
+sed 's/__ndk1/__1/g' "${PREBUILT_DIR}/sysroot/usr/include/c++/v1/__config_site" > build/codec2-libcxx/__config_site
+"${CLANGXX64}" -std=c++20 -O2 -fPIE -pie -nostdlib++ -fno-rtti \
+  -Wall -Wextra \
+  -Wno-deprecated-enum-enum-conversion \
+  -Wno-deprecated-anon-enum-enum-conversion \
+  -Wno-deprecated-copy \
+  -Wno-unused-parameter \
+  -isystem build/codec2-libcxx \
+  -Isrc/aidl/include \
+  -Isrc/codec2/include \
+  -Isrc/codec2 \
+  src/codec2/*.cpp \
+  "${SWCODEC_LIBS}/libcodec2_aidl_noisurface.so" \
+  "${SWCODEC_LIBS}/libcodec2_vndk.so" \
+  "${SWCODEC_LIBS}/libcodec2.so" \
+  "${SYSROOT_LIBS}/libbinder_ndk.so" \
+  "${SYSROOT_LIBS}/libcutils.so" \
+  "${SWCODEC_LIBS}/libc++.so" \
+  -Wl,--allow-shlib-undefined \
+  -llog -lc -lm -ldl \
+  -o "${GFX_OUT}/elish618_codec2"
 
 echo "==> 软件 Gatekeeper 和 GPU 内存统计"
 "${CLANGXX64}" -std=c++20 -O2 -fPIE -pie -static-libstdc++ \
@@ -255,7 +286,9 @@ done < <(find "${TOUCH_CLASSES_DIR}" -name "*.class" -print0)
 bash scripts/build-face.sh
 
 chmod +x "${GFX_OUT}/elish618_allocator" \
+         "${GFX_OUT}/elish618_bootctrl" \
          "${GFX_OUT}/elish618_composer3" \
+         "${GFX_OUT}/elish618_codec2" \
          "${GFX_OUT}/elish618_gatekeeper" \
          "${GFX_OUT}/elish618_gpumem_bpf" \
          "${GFX_OUT}/elish618_bluetooth" \

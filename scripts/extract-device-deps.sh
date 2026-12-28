@@ -89,4 +89,9 @@ for slib in "${SYS_LIBS[@]}"; do
   adb -s "${SERIAL}" pull "${slib/\/system\//\/vendor\/}" "${ROOT_DIR}/build/android-sysroot/$(basename "${slib}")" 2>/dev/null || true
 done
 
+mkdir -p "${ROOT_DIR}/build/android-sysroot/swcodec"
+for c2lib in libcodec2.so libcodec2_vndk.so libcodec2_aidl_noisurface.so libcodec2_hal_common.so android.hardware.media.c2-V2-ndk.so libc++.so; do
+  adb -s "${SERIAL}" pull "/apex/com.android.media.swcodec/lib64/${c2lib}" "${ROOT_DIR}/build/android-sysroot/swcodec/${c2lib}" 2>/dev/null || true
+done
+
 echo "==> 设备依赖提取完成！接下来可依次运行 ./scripts/build-userspace.sh 与 ./scripts/build-kernel.sh。"
