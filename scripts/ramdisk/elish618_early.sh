@@ -39,6 +39,16 @@ chmod 0755 /sys/kernel/tracing 2>/dev/null || true
 chmod 0666 /sys/kernel/tracing/trace_marker 2>/dev/null || true
 
 boot_mode=$(getprop ro.bootmode)
+# 非离线充电开机时提前拉升 CPU/UFS 最低频，避免 early-init/APEX/zygote 在默认低频下拖慢冷启动；
+# 息屏后由 elish618_adb_guardian.sh 自动切回省电档位。
+if [ "$boot_mode" != charger ]; then
+  echo 1248000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
+  echo 1958400 > /sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq 2>/dev/null || true
+  echo 2265600 > /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 2>/dev/null || true
+  for udf in /sys/class/devfreq/*ufshc*; do
+    [ -d "$udf" ] && echo 300000000 > "$udf/min_freq" 2>/dev/null || true
+  done
+fi
 # Android 17 的默认 PATH 未包含 Magisk 实际部署的目录，仅 Magisk Root 版在 zygote 启动前补齐。
 if [ ! -f /debug_ramdisk/elish618_noroot.sh ] && [ ! -f /debug_ramdisk/elish618_ksu.sh ] && [ -x /debug_ramdisk/su ]; then
   setprop ro.elish618.magisk_base_path "$PATH" 2>/dev/kmsg || true
@@ -276,16 +286,8 @@ if [ -f /debug_ramdisk/mapper32.elish618.so ]; then
   cp /debug_ramdisk/mapper32.elish618.so /dev/elish618_ov/hw32_u/mapper.elish618.so
   chmod 0644 /dev/elish618_ov/hw32_u/mapper.elish618.so
 fi
-if [ -f /debug_ramdisk/elish618_facesvc.jar ]; then
-  # 模型和本地库来自本轮启动镜像，不从用户可写的目录加载。
-  face_dir=/dev/elish618_ov/face
-  mkdir -p "$face_dir"
-  for file in elish618_facesvc.jar libopencv_java4.so libc++_shared.so yunet.onnx sface.onnx; do
-    cp "/debug_ramdisk/$file" "$face_dir/$file"
-    chmod 0644 "$face_dir/$file"
-  done
-  chcon -R u:object_r:system_file:s0 "$face_dir"
-fi
+# 软件人脸模型与本地库 (~60.7 MB) 仅在 sys.boot_completed=1 后由 elish618_facesvc 使用，
+# 改为在 post-fs 的 elish618_adb.sh 中异步复制到 /dev/elish618_ov/face，避免阻塞 early-init。
 if [ -f /debug_ramdisk/elish618_touch_settings.jar ]; then
   cp /debug_ramdisk/elish618_touch_settings.jar /dev/elish618_ov/elish618_touch_settings.jar
   chmod 0644 /dev/elish618_ov/elish618_touch_settings.jar

@@ -104,7 +104,7 @@ fi
 cd \"\${SRC}\"
 
 echo '==> 检查并幂等应用 elish ${KERNEL_VER} 内核补丁...'
-for pf in /host-patches/0001-*.patch /host-patches/000[4-9]-*.patch /host-patches/001[01689]-*.patch /host-patches/00[2-6][0-9]-*.patch; do
+for pf in /host-patches/0001-*.patch /host-patches/000[4-9]-*.patch /host-patches/001[01689]-*.patch /host-patches/00[2-7][0-9]-*.patch; do
   if [ -f \"\${pf}\" ]; then
     stamp=\".applied_\$(basename \"\${pf}\")\"
     # 反向预检须固定方向，不能让 patch 自动切回正向并把未应用项误判为已应用。

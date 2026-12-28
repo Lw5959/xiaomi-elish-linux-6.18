@@ -116,6 +116,23 @@ if [ -d /vendor/bt_firmware/image ]; then
   done
 fi
 
+# 异步复制软件人脸模型与本地库 (~60.7 MB) 至 /dev/elish618_ov/face，避免在 early-init 阻塞 init；
+# elish618_facesvc 直到 sys.boot_completed=1 才启动，并在入口等待 .ready 标记。
+if [ -f /debug_ramdisk/elish618_facesvc.jar ] && [ ! -f /dev/elish618_ov/face/.ready ]; then
+  (
+    face_dir=/dev/elish618_ov/face
+    mkdir -p "$face_dir"
+    chmod 0755 "$face_dir"
+    for file in elish618_facesvc.jar libopencv_java4.so libc++_shared.so yunet.onnx sface.onnx; do
+      cp "/debug_ramdisk/$file" "$face_dir/$file"
+      chmod 0644 "$face_dir/$file"
+    done
+    chcon -R u:object_r:system_file:s0 "$face_dir" 2>/dev/null || true
+    touch "$face_dir/.ready"
+    logk "prepared software face assets in /dev/elish618_ov/face"
+  ) &
+fi
+
 # 异步加载主线 Venus。按 video4linux 下的 qcom-venus-decoder / encoder 名称识别，编号由探测顺序决定。
 (
   for vko in v4l2-mem2mem.ko videobuf2-dma-contig.ko venus-core.ko venus-dec.ko venus-enc.ko; do

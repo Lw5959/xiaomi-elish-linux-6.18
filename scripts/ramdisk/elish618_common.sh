@@ -1,151 +1,152 @@
 #!/system/bin/sh
 # early-init 和文件系统挂载后都要应用这组属性。阶段独有的设置留在调用方。
+# 使用内置 printf（不依赖 mksh heredoc 所需的 /data/local/tmp）生成属性文件，
+# 并通过 resetprop -f / -n -f 批量导入，避免逐条 fork+exec 数百次阻塞 init 启动链路。
 elish_prop() {
   /debug_ramdisk/resetprop "$@" 2>/dev/null || true
 }
 
 if [ "${ELISH_COMMON_FUNCS_ONLY:-0}" != "1" ]; then
-elish_prop debug.stagefright.ccodec 4
-elish_prop debug.stagefright.c2inputsurface -1
-# Android 17 在 ro.vendor.api_level<=202403 时默认回落 hidl，显式切至 aidl 以同时发现
-# 主线 Venus 硬件解码服务 (default) 与软件编解码服务 (software) 的 AIDL V2 实例。
-elish_prop media.c2.hal.selection aidl
-# 与主声卡单混音端口一致，避免普通媒体再请求独立的深缓冲输出。
-elish_prop audio.deep_buffer.media false
-elish_prop ro.hardware.egl angle
-elish_prop persist.graphics.egl angle
-elish_prop ro.hardware.vulkan adreno
-elish_prop debug.angle.feature_overrides_disabled supportsSwapchainMaintenance1
-elish_prop debug.angle.feature_overrides_enabled forceInitShaderVariables
-elish_prop debug.sf.nobootanimation 0
-elish_prop persist.sys.boot_audio.enabled 0
-elish_prop persist.sys.bootanim.play_sound 0
-elish_prop ro.config.PlayBootsound 0
-elish_prop ro.sf.support_privacy_shield false
-elish_prop ro.boot.verifiedbootstate green
-elish_prop ro.boot.flash.locked 1
-elish_prop ro.boot.vbmeta.device_state locked
-elish_prop ro.secureboot.lockstate locked
-elish_prop ro.boot.veritymode enforcing
-elish_prop debug.renderengine.backend skiavkthreaded
-# 全量预热会阻塞开机动画；保留模糊、阴影和画中画等转场所需的预热。
-elish_prop service.sf.prime_shader_cache true
-for layer in image_layers clipped_layers edge_extension_shader image_dimmed_layers \
-             transparent_image_dimmed_layers clipped_dimmed_image_layers; do
-  elish_prop "debug.sf.prime_shader_cache.$layer" false
-done
-unset layer
-elish_prop ro.hwui.use_vulkan true
-elish_prop vendor.gralloc.disable_ubwc 1
-elish_prop ro.surface_flinger.has_HDR_display false
-elish_prop ro.surface_flinger.protected_contents false
-elish_prop ro.surface_flinger.use_color_management false
-elish_prop ro.surface_flinger.use_content_detection_for_refresh_rate false
-elish_prop ro.surface_flinger.enable_frame_rate_override false
-elish_prop ro.surface_flinger.refresh_rate_switching false
-# 解除 Android 15-17 默认将游戏限制在 60fps 的框架覆写，以及澎湃 SmartPower/MiMotion/视频动态降帧策略，
-# 确保单 120Hz 面板下全部应用、游戏与横竖屏转场全程运行在 120Hz。
-elish_prop ro.surface_flinger.game_default_frame_rate_override 120
-elish_prop debug.graphics.game_default_frame_rate.disabled true
-elish_prop -n persist.graphics.game_default_frame_rate.disabled true
-elish_prop ro.surface_flinger.set_touch_timer_ms 0
-elish_prop ro.surface_flinger.set_idle_timer_ms 0
-elish_prop vendor.display.enable_optimize_refresh 0
-elish_prop vendor.display.disable_dynamic_sf_idle 1
-elish_prop -n persist.sys.smartpower.display.enable false
-elish_prop -n persist.sys.smartpower.limit.normal.max.refresh.rate.enable false
-elish_prop -n persist.vendor.video.dfps false
-elish_prop -n persist.vendor.video.dfps.level 120
-elish_prop ro.vendor.mi_sf.tp_idle_45hz false
-elish_prop ro.vendor.mi_sf.new_dynamic_refresh_rate false
-elish_prop debug.sf.enable_advanced_sf_phase_offset 0
-elish_prop debug.sf.enable_gl_backpressure 0
-# 开启原生 HWC presentFence 背压，防止单帧超时触发连续多帧 EBUSY 锁步滞后。
-elish_prop debug.sf.disable_backpressure 0
+mkdir -p /dev/elish618_ov 2>/dev/null || true
 
-# 120 Hz 下每帧 8.33 ms，SurfaceFlinger 和应用使用各自的时间预算。
+if [ ! -s /dev/elish618_ov/elish_common.prop ]; then
+  # Android 17 在 ro.vendor.api_level<=202403 时默认回落 hidl，显式切至 aidl 以发现 Venus 硬件解码与软件编解码；
+  # 关闭 HyperOS 启动期合成着色器预热循环（Turnip Vulkan 下每次开机触发百余次未命中并阻塞 SF 4–7 秒），
+  # 保留 /data/misc/surfaceflinger 真实磁盘 ShaderCache 与 EnhanceVkPipelineCache；
+  # 解除 60fps 游戏帧率覆写与 MiMotion 动态降帧，保持 120Hz 与 kawase2 双滤波毛玻璃。
+  printf '%s\n' \
+    'debug.stagefright.ccodec=4' \
+    'debug.stagefright.c2inputsurface=-1' \
+    'media.c2.hal.selection=aidl' \
+    'audio.deep_buffer.media=false' \
+    'ro.hardware.egl=angle' \
+    'persist.graphics.egl=angle' \
+    'ro.hardware.vulkan=adreno' \
+    'debug.angle.feature_overrides_disabled=supportsSwapchainMaintenance1' \
+    'debug.angle.feature_overrides_enabled=forceInitShaderVariables' \
+    'debug.sf.nobootanimation=0' \
+    'persist.sys.boot_audio.enabled=0' \
+    'persist.sys.bootanim.play_sound=0' \
+    'ro.config.PlayBootsound=0' \
+    'ro.sf.support_privacy_shield=false' \
+    'ro.boot.verifiedbootstate=green' \
+    'ro.boot.flash.locked=1' \
+    'ro.boot.vbmeta.device_state=locked' \
+    'ro.secureboot.lockstate=locked' \
+    'ro.boot.veritymode=enforcing' \
+    'debug.renderengine.backend=skiavkthreaded' \
+    'service.sf.prime_shader_cache=false' \
+    'ro.hwui.use_vulkan=true' \
+    'vendor.gralloc.disable_ubwc=1' \
+    'ro.surface_flinger.has_HDR_display=false' \
+    'ro.surface_flinger.protected_contents=false' \
+    'ro.surface_flinger.use_color_management=false' \
+    'ro.surface_flinger.use_content_detection_for_refresh_rate=false' \
+    'ro.surface_flinger.enable_frame_rate_override=false' \
+    'ro.surface_flinger.refresh_rate_switching=false' \
+    'ro.surface_flinger.game_default_frame_rate_override=120' \
+    'debug.graphics.game_default_frame_rate.disabled=true' \
+    'ro.surface_flinger.set_touch_timer_ms=0' \
+    'ro.surface_flinger.set_idle_timer_ms=0' \
+    'vendor.display.enable_optimize_refresh=0' \
+    'vendor.display.disable_dynamic_sf_idle=1' \
+    'ro.vendor.mi_sf.tp_idle_45hz=false' \
+    'ro.vendor.mi_sf.new_dynamic_refresh_rate=false' \
+    'debug.sf.enable_advanced_sf_phase_offset=0' \
+    'debug.sf.enable_gl_backpressure=0' \
+    'debug.sf.disable_backpressure=0' \
+    'debug.sf.use_phase_offsets_as_durations=1' \
+    'debug.sf.late.sf.duration=5500000' \
+    'debug.sf.early.sf.duration=6500000' \
+    'debug.sf.earlyGl.sf.duration=12500000' \
+    'debug.sf.late.app.duration=8000000' \
+    'debug.sf.early.app.duration=8000000' \
+    'debug.sf.earlyGl.app.duration=8000000' \
+    'ro.vendor.display.default_fps=120' \
+    'ro.vendor.dfps.enable=false' \
+    'ro.vendor.smart_dfps.enable=false' \
+    'persist.vendor.dfps.level=120' \
+    'ro.surface_flinger.supports_background_blur=1' \
+    'debug.renderengine.blur_algorithm=kawase2' \
+    'persist.sys.background_blur_supported=true' \
+    'persist.sys.background_blur_status_default=true' \
+    'persist.sys.background_blur_setting=1' \
+    'persist.sys.background_SFAnimation_refreshRate=120' \
+    'persist.sys.sf.hwblur.enable=false' \
+    'persist.sys.background_qcom_blur=false' \
+    'persist.sys.bionic_material_supported=true' \
+    'persist.sys.add_blurnoise_supported=false' \
+    'persist.sys.sf.dynamic.log=0' \
+    'persist.debug.dfx_blur_log=false' \
+    'persist.sys.wm.debug.sc.tx.dog_fooding=false' \
+    'ro.miui.support_prune=false' \
+    'ro.display.mimotion=false' \
+    'ro.display.mimotion2=false' \
+    'persist.sys.computility.version=2025' \
+    'persist.sys.computility.cpulevel=6' \
+    'persist.sys.computility.gpulevel=6' \
+    'persist.sys.computilityV2.version=2026' \
+    'persist.sys.computilityV2.cpulevel=4' \
+    'persist.sys.computilityV2.gpulevel=4' \
+    'persist.sys.computilityV2.devicelevel=4' \
+    'persist.sys.trim_rendernode.enable=false' \
+    'persist.sys.trim_rendernode_check.enable=false' \
+    'ro.hwui.texture_cache_flushrate=0.0' \
+    'ro.hwui.texture_cache_size=144' \
+    'ro.hwui.layer_cache_size=96' \
+    'persist.miui.home_sf_anim=true' \
+    'ro.launcher.blur.appLaunch=0' \
+    'ro.vendor.qspm.enable=false' \
+    'persist.sys.perfdebug.monitor.enable=0' \
+    'persist.sys.miui_scout_enable=false' \
+    'persist.sys.stability.scout.enable=false' \
+    'persist.sys.stability.litescout.enable=false' \
+    'persist.sys.stability.scout.check_frozen=false' \
+    'persist.sys.sysrqOnAnr_D_state=false' \
+    > /dev/elish618_ov/elish_common.prop
+fi
+
+if [ ! -s /dev/elish618_ov/elish_common_n.prop ]; then
+  # 仅在本次启动内存中覆写，不写入 /data/property，保留原机持久配置。
+  printf '%s\n' \
+    'persist.graphics.game_default_frame_rate.disabled=true' \
+    'persist.sys.smartpower.display.enable=false' \
+    'persist.sys.smartpower.limit.normal.max.refresh.rate.enable=false' \
+    'persist.vendor.video.dfps=false' \
+    'persist.vendor.video.dfps.level=120' \
+    'persist.sys.mimd.reclaim.enable=false' \
+    'persist.sys.use_boot_compact=false' \
+    'sys.mem.swappiness_on_launcher=10' \
+    'sys.mem.swappiness_on_start=10' \
+    > /dev/elish618_ov/elish_common_n.prop
+fi
+
+elish_prop -f /dev/elish618_ov/elish_common.prop
+elish_prop -n -f /dev/elish618_ov/elish_common_n.prop
+
 elish_prop --delete debug.sf.high_fps_early_gl_phase_offset_ns
 elish_prop --delete debug.sf.high_fps_early_phase_offset_ns
 elish_prop --delete debug.sf.high_fps_late_app_phase_offset_ns
 elish_prop --delete debug.sf.high_fps_late_sf_phase_offset_ns
-elish_prop debug.sf.use_phase_offsets_as_durations 1
-# DPU 多平面直通耗时 <1 ms，保留 5.5 ms/6.5 ms 满足 video-mode DPU 锁存窗口；
-# 横屏线性 ROT_90 混合合成下 Adreno 650 RenderEngine 均值 4.7 ms（峰值 7-10 ms），
-# earlyGl 设为 12.5 ms（提前 4.17 ms 启算 GPU）既覆盖 120 Hz 旋转合成耗时，又较 13.5 ms 多留 1 ms 下一拍调度余量。
-elish_prop debug.sf.late.sf.duration 5500000
-elish_prop debug.sf.early.sf.duration 6500000
-elish_prop debug.sf.earlyGl.sf.duration 12500000
-elish_prop debug.sf.late.app.duration 8000000
-elish_prop debug.sf.early.app.duration 8000000
-elish_prop debug.sf.earlyGl.app.duration 8000000
-elish_prop ro.vendor.display.default_fps 120
-elish_prop ro.vendor.dfps.enable false
-elish_prop ro.vendor.smart_dfps.enable false
-elish_prop persist.vendor.dfps.level 120
-elish_prop ro.surface_flinger.supports_background_blur 1
-# 保持 AOSP/HyperOS 4 默认双滤波 kawase2；旧版 kawase 在 2560x2560 线性 PassBlur 冷解锁时会导致 Turnip/drm_sched-ring0 围栏卡死数秒。
-elish_prop debug.renderengine.blur_algorithm kawase2
-elish_prop persist.sys.background_blur_supported true
-elish_prop persist.sys.background_blur_status_default true
-elish_prop persist.sys.background_blur_setting 1
-elish_prop persist.sys.background_SFAnimation_refreshRate 120
-elish_prop persist.sys.sf.hwblur.enable false
-elish_prop persist.sys.background_qcom_blur false
-elish_prop persist.sys.bionic_material_supported true
-elish_prop persist.sys.add_blurnoise_supported false
-elish_prop persist.sys.sf.dynamic.log 0
-elish_prop persist.debug.dfx_blur_log false
+elish_prop --delete debug.sysui.screenshot_blur
+
 # 任一非空过滤器都会开启事务栈调试。只在内存中清除旧版占位值，保留用户的调试条件。
 for tx_filter in persist.wm.debug.sc.tx.log_match_call persist.wm.debug.sc.tx.log_match_name; do
-  if [ "$(/debug_ramdisk/resetprop "$tx_filter")" = "__elish_off__" ]; then
+  if [ "$(/debug_ramdisk/resetprop "$tx_filter" 2>/dev/null)" = "__elish_off__" ]; then
     elish_prop -n "$tx_filter" ""
   fi
 done
-elish_prop persist.sys.wm.debug.sc.tx.dog_fooding false
-
-# 桌面模糊、动画和渲染缓存；单 120Hz 非 LTPO 屏关闭 MiMotion 避免转场/应用被降帧至 60/30Hz。
-elish_prop --delete debug.sysui.screenshot_blur
-elish_prop ro.miui.support_prune false
-elish_prop ro.display.mimotion false
-elish_prop ro.display.mimotion2 false
-elish_prop persist.sys.computility.version 2025
-elish_prop persist.sys.computility.cpulevel 6
-elish_prop persist.sys.computility.gpulevel 6
-elish_prop persist.sys.computilityV2.version 2026
-elish_prop persist.sys.computilityV2.cpulevel 4
-elish_prop persist.sys.computilityV2.gpulevel 4
-elish_prop persist.sys.computilityV2.devicelevel 4
-elish_prop persist.sys.trim_rendernode.enable false
-elish_prop persist.sys.trim_rendernode_check.enable false
-elish_prop ro.hwui.texture_cache_flushrate 0.0
-elish_prop ro.hwui.texture_cache_size 144
-elish_prop ro.hwui.layer_cache_size 96
-elish_prop persist.miui.home_sf_anim true
-elish_prop ro.launcher.blur.appLaunch 0
-elish_prop ro.vendor.qspm.enable false
-elish_prop persist.sys.perfdebug.monitor.enable 0
-elish_prop persist.sys.miui_scout_enable false
-elish_prop persist.sys.stability.scout.enable false
-elish_prop persist.sys.stability.litescout.enable false
-elish_prop persist.sys.stability.scout.check_frozen false
-elish_prop persist.sys.sysrqOnAnr_D_state false
 fi
 
 # 文件系统挂载阶段可能刚刚加载 ashmem，按当前节点选择实现。
 elish_memory_props() {
+  mkdir -p /dev/elish618_ov 2>/dev/null || true
   if [ -e /dev/ashmem ]; then
-    elish_prop sys.use_memfd false
-    elish_prop persist.sys.use_memfd false
+    printf 'sys.use_memfd=false\npersist.sys.use_memfd=false\n' > /dev/elish618_ov/elish_mem.prop
   else
-    elish_prop sys.use_memfd 1
-    elish_prop persist.sys.use_memfd true
+    printf 'sys.use_memfd=1\npersist.sys.use_memfd=true\n' > /dev/elish618_ov/elish_mem.prop
   fi
-  # 关闭 6.18 不支持的 4.19 Mimd 内存控制节点（避免首次解锁拉起数十进程时频繁 ENOENT 报错），
-  # 关闭解锁初期强制内存压缩风暴，并将框架启动期 swappiness 同步压至 10。
-  elish_prop -n persist.sys.mimd.reclaim.enable false
-  elish_prop -n persist.sys.use_boot_compact false
-  elish_prop -n sys.mem.swappiness_on_launcher 10
-  elish_prop -n sys.mem.swappiness_on_start 10
+  elish_prop -f /dev/elish618_ov/elish_mem.prop
 }
 
 # 平衡 6GB RAM 的透明大页、kswapd 水位与 MGLRU 换页策略：

@@ -118,25 +118,34 @@ if [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ -f /dev/elish618_
 fi
 
 if [ -x /debug_ramdisk/resetprop ]; then
-  # 只在本次启动调整小米 lmkd 的批量清理命令。默认会连续清掉最多 50 个
-  # 缓存进程，包括设置和桌面小组件。内存不足时仍按原有水位回收。
-  /debug_ramdisk/resetprop -n persist.sys.mmms.clean.cached.process.limit 0
-  # 6.18 没有小米 SmartCache，避免原厂 init 为它关闭多代 LRU。
-  /debug_ramdisk/resetprop -n persist.sys.stability.SmartCacheEnable false
-  # elish 后台组只有 CPU 0–2，保留一个小核供其他后台服务使用。
-  /debug_ramdisk/resetprop dalvik.vm.background-dex2oat-threads 2
-  . /debug_ramdisk/elish618_common.sh
+  mkdir -p /dev/elish618_ov 2>/dev/null || true
+  if [ ! -s /dev/elish618_ov/elish_props_n.prop ]; then
+    # 仅在本次启动调整小米 lmkd 批量清理上限与禁用 6.18 不支持的 SmartCache；
+    # 使用内置 printf 避免早期挂载 /data 前 mksh heredoc 创建临时文件失败。
+    printf '%s\n' \
+      'persist.sys.mmms.clean.cached.process.limit=0' \
+      'persist.sys.stability.SmartCacheEnable=false' \
+      > /dev/elish618_ov/elish_props_n.prop
+  fi
+  if [ ! -s /dev/elish618_ov/elish_props.prop ]; then
+    # elish 后台组仅 CPU 0–2 保留 2 线程；蓝牙音频强制走 AOSP 软件编码。
+    printf '%s\n' \
+      'dalvik.vm.background-dex2oat-threads=2' \
+      'persist.sys.enable_rescue=false' \
+      'persist.device_config.configuration.disable_rescue_party=true' \
+      'persist.bluetooth.a2dp_offload.disabled=true' \
+      'ro.bluetooth.a2dp_offload.supported=false' \
+      > /dev/elish618_ov/elish_props.prop
+  fi
   if [ -f /debug_ramdisk/ashmem_linux.ko ] && [ ! -e /dev/ashmem ]; then
     insmod /debug_ramdisk/ashmem_linux.ko 2>/dev/kmsg && logk "loaded ashmem_linux.ko (/dev/ashmem)" || logk "insmod ashmem_linux.ko failed"
     chmod 0666 /dev/ashmem 2>/dev/null || true
   fi
+  . /debug_ramdisk/elish618_common.sh
+  /debug_ramdisk/resetprop -n -f /dev/elish618_ov/elish_props_n.prop 2>/dev/null || true
+  /debug_ramdisk/resetprop -f /dev/elish618_ov/elish_props.prop 2>/dev/null || true
   elish_memory_props
   elish_apply_vm_tuning
-  /debug_ramdisk/resetprop persist.sys.enable_rescue false 2>/dev/null || true
-  /debug_ramdisk/resetprop persist.device_config.configuration.disable_rescue_party true 2>/dev/null || true
-  # 蓝牙音频强制走 AOSP 软件编码 (android.hardware.bluetooth.audio@2.0)，避免调用已剥离的高通 4.19 offload HAL
-  /debug_ramdisk/resetprop persist.bluetooth.a2dp_offload.disabled true 2>/dev/null || true
-  /debug_ramdisk/resetprop ro.bluetooth.a2dp_offload.supported false 2>/dev/null || true
   logk "early-fs resetprop done (egl=$(getprop ro.hardware.egl) re=$(getprop debug.renderengine.backend) usb=$(getprop persist.sys.usb.config))"
 fi
 

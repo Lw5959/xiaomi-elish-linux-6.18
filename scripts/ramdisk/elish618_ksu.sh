@@ -15,13 +15,16 @@ if [ ! -x /debug_ramdisk/.elish_rp ] && [ -x /debug_ramdisk/magisk ]; then
 fi
 
 # 停止可能已拉起的 magiskd，不调用 `magisk --stop` 以免误卸载主线 HAL bind-mount。
-for pid in $(pidof magiskd 2>/dev/null); do
-  kill -TERM "$pid" 2>/dev/null || true
-done
-sleep 0.1
-for pid in $(pidof magiskd 2>/dev/null); do
-  kill -KILL "$pid" 2>/dev/null || true
-done
+magisk_pids=$(pidof magiskd 2>/dev/null)
+if [ -n "$magisk_pids" ]; then
+  for pid in $magisk_pids; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  sleep 0.1
+  for pid in $(pidof magiskd 2>/dev/null); do
+    kill -KILL "$pid" 2>/dev/null || true
+  done
+fi
 
 # 用零退出占位脚本替换 /debug_ramdisk/magisk，使 magiskinit 注入的 post-fs-data /
 # boot-complete 钩子静默空转，不启动守护进程也不挂载模块目录。
