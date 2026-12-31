@@ -2,16 +2,16 @@
 
 [English](README.en.md) · [v4 目标](GOAL.md) · [验收清单](TODO.md) · [硬件与截图](docs/HARDWARE.md) · [构建与刷写](docs/BUILD.md) · [线刷说明](docs/RELEASE.md)
 
-本项目将 Linux 6.18.32 和澎湃 OS 4（Android 17，`OS4.0.6.0.XPYCNXM`）适配到小米平板 5 Pro Wi-Fi。**v5 正式版（`elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v5`）** 不要求选择硬件厂商：同一份 `vendor_boot.img` 由内核按 ABL 面板名自动匹配 CSOT / BOE 与对应触控固件，原厂指纹服务独立识别 FPC / Goodix。
+本项目将 Linux 6.18.32 和澎湃 OS 4（Android 17，`OS4.0.6.0.XPYCNXM`）适配到小米平板 5 Pro Wi-Fi。**v6 正式版（`elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v6`）** 不要求选择硬件厂商：同一份 `vendor_boot.img` 由内核按 ABL 面板名自动匹配 CSOT / BOE 与对应触控固件，原厂指纹服务独立识别 FPC / Goodix。
 
-## 当前状态（v5 Release）
+## 当前状态（v6 Release）
 
-- **显示、全局 120 Hz 与系统流畅度**：原生 2560×1600 / 120 Hz，解除 Android 17 游戏 60 fps 覆写与澎湃 SmartPower / MiMotion / 视频动态降帧，实测设置、笔记、抖音全程锁满 120 Hz（设置快滑 99.85% 满帧、通知栏 5 次下拉 0.71% 掉帧且 `Davey!=0`）；开机早期关闭全局 `THP=always`（改为 `madvise`/`defrag=never`）并压低 `swappiness=10` 与合理 `kswapd` 水位，首次解锁 35 s 内 `ZRAM` 由 `915 MB` 降至 `2 MB`、`allocstall=0`；提升 `display` 合成组至 `uclamp=60 / shares=5120` 并完成壁纸 `speed` 编译；实测 LPDDR5 内存带宽 `26.16 GB/s` 满血运行；YV12/NV12 视频黑屏与 `SurfaceFlinger` 崩溃（Issue #1）已根治。
-- **硬件视频解码**：新增主线 Venus V4L2 AIDL V2 解码服务 `elish618_codec2`，完整注册 `c2.qti.{avc,hevc,vp9,vp8,mpeg2}.decoder` 五类高通硬件解码器并实测 5/5 通过。
-- **启动稳健、电源与充电**：新增原生 AIDL V1 `IBootControl`（`elish618_bootctrl`）自动将 `boot_a` 标稳（`successful=1`）并在 `qcom-pon`（[0069](patches/0069-power-qcom-pon-disarm-failsafe-after-boot.patch)）解除启动/离线充电故障安全锁存，根治低电量关机充电及多次重启掉 Fastboot（Issue #5）；按原厂规格恢复 4.45 V 浮充上限、4.40 V 复充与完整软硬件 JEITA 温控（实机 100% Full），修复原装 67W 充电器断连与 PPS 6 s 保活并只读上报 `67W Max`。
-- **无线、音频与 USB**：修复 `ath11k` 接收管理帧缺少 `boottime_ns` 导致的 5 GHz 扫描异常（Issue #6，[0068](patches/0068-wifi-ath11k-set-rx-boottime-ns.patch)），保留 5 GHz Wi-Fi 6 中国区频规与 QCA6390 `s2idle` 真 WoW 休眠零断连；蓝牙 A2DP 屏蔽无软件编码器的 `LHDCv2/v3/v5` 空桩并修复 HIDL 15 s 断连定时器（耳机 AAC 持续播放已验）；关闭 USB2 Gadget LPM 并恢复原厂 HS-PHY 眼图调优，Windows 11 480 Mbps 高速 MTP、macOS MTP 与实体 OTG U 盘读写弹出均通过。
-- **认证、Root、外设与社区贡献**：提供 **Magisk 31.1 / KernelSU v3.3.2（`boot_ksu.img`）/ 免 Root** 三种启动镜像；原厂 QSEECom / Keymaster / Gatekeeper 与 FPC1540 侧边指纹（保留 FPC/Goodix 互斥）、2D 软件人脸、同源 `--keep-data` 持久保数据升级（v3/v4 → v5）、蓝牙键盘 `ITouchFeature/default`、双击亮屏、WPS / CAJ / 中望 CAD 办公回归、Magisk 31.1 + ZygiskNext + LSPosed 完整激活均已验证；合入社区 PR #2（官方 Pogo 磁吸键盘 USB2 Host 与 MCU 上电，实机冷启自动枚举 `3206:3ffc`）、PR #3（WGP 主动笔 8 倍坐标 `12799×20479` 与小米灵感触控笔 `0022:4d80`）与 PR #7（可选 Pogo 键盘输入法切换脚本）。
-- **待后续硬件复核项**：BOE 面板与 Goodix 指纹模组实物复核、手写笔侧边 IDT P9418 反向 5V 磁吸无线充守护（独立安全专项）、实体蓝牙触控板睡眠重连与整晚离电长稳追踪，详见 [验收清单](TODO.md)。
+- **Adreno 650 GPU（Mesa 26.3.3 64/32 位 Turnip）、UBWC 3.0 硬件压缩与全局 120 Hz**：自源码零警告构建 64/32 位 Mesa 26.3.3 `Turnip`（Vulkan 1.3.363），恢复上游 A650 `GMEM_BASE=0`、关闭 `has_vm_bind`/`has_set_iova` 并修复 `tu_image.cc` 对 `MUTABLE_FORMAT` + UBWC 的 `TILE6_3` 布局冲突；在 `elish618_allocator` 与 `elish618_composer3`（`drmModeAddFB2WithModifiers`）全系统启用高通 **UBWC 3.0（`0x500000000000001`）** 硬件压缩直出并将 `earlyGl.sf.duration` 收敛至 `7.5 ms`，同时赋予 `/dev/dri/renderD128` `gpu_device` 标签。实测上滑回桌面 RenderEngine 耗时从 `7.416 ms` 降至 **`2.924 ms`（-60.6%，97.0% 稳 120 FPS）**，控制中心二次下拉 `0` 丢帧，3D 游戏 `SuperTuxKart 1.5` 实景赛道 **120.0 FPS**、《水果忍者》`0.23%` 掉帧，相机叠 3 次控制中心压测 `0` `VK_ERROR_DEVICE_LOST` / `0` 新 tombstone；配合 `THP=madvise`、`swappiness=10` 与 `0070` F2FS checkpoint 优化。
+- **Adreno 650 Vulkan Compute GPU ISP、硬件视频解码与杜比音效**：相机 HAL 接入 3 阶段 GLSL 450 Vulkan Compute GPU ISP（RAW10 解包、5×5 Malvar-He-Cutler 去马赛克、白平衡后高光去饱和、增益自适应双边降噪、50 Hz 防频闪 10 ms 量化 AE 与柔和分步 VCM AF），实测 4208×3120 预览 **`17.7–24.9 ms`**（30 fps）、13MP 拍照 **`418.75 ms`**；原生 AIDL V2 `elish618_codec2` 接入主线 Venus V4L2（4K HEVC / 1080p60 H.264 零拷贝硬解通过）；恢复原厂 `dms@2.0` 与 `libhwdap.so`，「音质音效」与「小米音效 ↔ 杜比全景声」/10 段均衡器调节实时生效。
+- **启动稳健、67W PPS 闭环快充与 6 GB 内存扩展**：原生 AIDL V1 `IBootControl`（`elish618_bootctrl`）+ `0069` 根治低电量关机及多次重启掉 Fastboot（Issue #5）；`0071` + `0074` 恢复 SMB5 电流上限并为双电荷泵补齐 500 ms `IBUS`/`VBAT` 闭环阶梯调压（严守单体 `<= 4.45 V` 与完整软硬件 JEITA，67W 实充峰值待低电量接原装 67W 充电头观察）；`0073` 修复开启 6 GB 内存扩展（`persist.miui.extm.bdsize=6144`）无限重启，实测连续冷启正常进桌面。
+- **小米激活锁、无线、音频与 USB**：`0072` + `elish_qseecom` 放行全部原厂签名 TA（`cardapp`/`fpcenu`/`gfenu`），根治激活设备/查找平板 `cloudsp_fid 参数不能为空 (code: 10016)`，实机扫码登录小米账号并打开「查找我的平板」通过；`0068` 修复 `ath11k` 5 GHz 扫描 `boottime_ns`（Issue #6），2.4 GHz 热点与 `s2idle` 真 WoW 休眠均已验（5 GHz 热点受主线缺少 Vendor WifiHal 国家码接口限制）；蓝牙 A2DP AAC 零断连、Windows 11 480 Mbps 高速 MTP / macOS MTP / 实体 OTG U 盘均通过。
+- **认证、Root、外设与社区贡献**：提供 **Magisk 31.1 / KernelSU v3.3.2（`boot_ksu.img`）/ 免 Root** 三种零编译警告启动镜像；支持同源 v3/v4/v5 `--keep-data` 保数据升级至 v6；原厂 QSEECom / Keymaster / Gatekeeper、FPC1540 侧边指纹、2D 软件人脸、蓝牙键盘、双击亮屏、办公回归与社区 PR #2 / #3 / #7 均持续生效。
+- **待后续硬件复核项**：BOE 面板与 Goodix 指纹模组实物复核、手写笔侧边 IDT P9418 反向 5V 磁吸无线充守护（独立安全专项）、实体蓝牙触控板睡眠重连、低电量 67W PD/PPS 实充功率曲线与整晚离电长稳追踪，详见 [验收清单](TODO.md)。
 
 **刷写前请备份。** 原厂认证服务无法保证沿用旧软件凭据。保留数据脚本不迁移密钥。当前 SELinux 为 Permissive，用户数据未开启文件加密。临时引导不会更新 ODM 或 vendor。
 

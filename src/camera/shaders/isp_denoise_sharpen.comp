@@ -1,0 +1,143 @@
+#version 450
+/*
+ * isp_denoise_sharpen.comp — Adreno 650 Vulkan Compute GPU ISP 阶段 2
+ *
+ * 职责：
+ * 1. 基于模拟增益自适应的 3x3 联合双边保边降噪（色度强降噪消除暗部彩斑，亮度轻保边保留细节）；
+ * 2. 软阈值 Coring 3x3 亮度反锐化掩模 (USM)，提升文字与边缘锐度而不放大平滑区噪声；
+ * 3. 可选在中心 36%x36% 区域同步计算归一化 Tenengrad 自动对焦清晰度，避免 CPU 回读整帧像素。
+ */
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InRgba {
+    uint in_px[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutRgba {
+    uint out_px[];
+};
+
+layout(std430, binding = 2) buffer StatsOutput {
+    uint stats[8];
+};
+
+layout(push_constant) uniform IspPass2Params {
+    uint w;
+    uint h;
+    float inv_2sigma_y2;
+    float inv_2sigma_c2;
+    float sharp_strength;
+    float coring;
+    uint compute_af;
+    uint pad0;
+} pc;
+
+shared uint wg_af_grad;
+shared uint wg_af_luma;
+shared uint wg_af_cnt;
+
+vec3 load_rgb(int x, int y) {
+    int cx = clamp(x, 0, int(pc.w) - 1);
+    int cy = clamp(y, 0, int(pc.h) - 1);
+    return unpackUnorm4x8(in_px[uint(cy) * pc.w + uint(cx)]).rgb;
+}
+
+vec3 rgb_to_ycbcr(vec3 c) {
+    float y  =  0.299000 * c.r + 0.587000 * c.g + 0.114000 * c.b;
+    float cb = -0.168736 * c.r - 0.331264 * c.g + 0.500000 * c.b;
+    float cr =  0.500000 * c.r - 0.418688 * c.g - 0.081312 * c.b;
+    return vec3(y, cb, cr);
+}
+
+vec3 ycbcr_to_rgb(vec3 ycc) {
+    float r = ycc.x + 1.402000 * ycc.z;
+    float g = ycc.x - 0.344136 * ycc.y - 0.714136 * ycc.z;
+    float b = ycc.x + 1.772000 * ycc.y;
+    return clamp(vec3(r, g, b), vec3(0.0), vec3(1.0));
+}
+
+void main() {
+    if (pc.compute_af != 0u) {
+        if (gl_LocalInvocationID.x == 0u && gl_LocalInvocationID.y == 0u) {
+            wg_af_grad = 0u;
+            wg_af_luma = 0u;
+            wg_af_cnt = 0u;
+        }
+        barrier();
+    }
+
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx < pc.w && gy < pc.h) {
+        int ix = int(gx);
+        int iy = int(gy);
+
+        vec3 c_center = rgb_to_ycbcr(load_rgb(ix, iy));
+        float y_sum = 0.0;
+        float wy_sum = 0.0;
+        vec2 c_sum = vec2(0.0);
+        float wc_sum = 0.0;
+        float y_blur = 0.0;
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                float sw = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
+                vec3 n = rgb_to_ycbcr(load_rgb(ix + dx, iy + dy));
+                float dY = n.x - c_center.x;
+                float dY2 = dY * dY;
+                float wy = sw * exp(-dY2 * pc.inv_2sigma_y2);
+                float wc = sw * exp(-dY2 * pc.inv_2sigma_c2);
+                y_sum += n.x * wy;
+                wy_sum += wy;
+                c_sum += n.yz * wc;
+                wc_sum += wc;
+                y_blur += n.x * sw;
+            }
+        }
+
+        float y_clean = y_sum / max(wy_sum, 1e-5);
+        vec2 cbcr_clean = c_sum / max(wc_sum, 1e-5);
+        y_blur *= (1.0 / 16.0);
+
+        /* 软阈值 Coring 反锐化掩模：平滑区低于阈值零增益，边缘区锐化 */
+        float diff = y_clean - y_blur;
+        float mag = max(0.0, abs(diff) - pc.coring);
+        float delta = clamp(sign(diff) * mag * pc.sharp_strength, -0.15, 0.15);
+        float y_final = clamp(y_clean + delta, 0.0, 1.0);
+
+        vec3 out_rgb = ycbcr_to_rgb(vec3(y_final, cbcr_clean));
+        out_px[gy * pc.w + gx] = packUnorm4x8(vec4(out_rgb, 1.0));
+
+        /* 中心 36%x36% 抗噪 Tenengrad 清晰度统计：先做 2x2 盒式平滑抑制暗光单像素噪点，防止 AF 误锁无穷远 */
+        if (pc.compute_af != 0u && ((gx & 1u) == 0u) && ((gy & 1u) == 0u)) {
+            uint x0 = (pc.w * 32u) / 100u;
+            uint x1 = (pc.w * 68u) / 100u;
+            uint y0 = (pc.h * 32u) / 100u;
+            uint y1 = (pc.h * 68u) / 100u;
+            if (gx >= x0 && gx + 3u < x1 && gy >= y0 && gy + 3u < y1) {
+                float b00 = (load_rgb(ix,     iy    ).g + load_rgb(ix + 1, iy    ).g +
+                             load_rgb(ix,     iy + 1).g + load_rgb(ix + 1, iy + 1).g) * 63.75;
+                float b02 = (load_rgb(ix + 2, iy    ).g + load_rgb(ix + 3, iy    ).g +
+                             load_rgb(ix + 2, iy + 1).g + load_rgb(ix + 3, iy + 1).g) * 63.75;
+                float b20 = (load_rgb(ix,     iy + 2).g + load_rgb(ix + 1, iy + 2).g +
+                             load_rgb(ix,     iy + 3).g + load_rgb(ix + 1, iy + 3).g) * 63.75;
+                int dgx = int(round(b02 - b00));
+                int dgy = int(round(b20 - b00));
+                uint grad_q4 = uint(dgx * dgx + dgy * dgy) >> 4u;
+                atomicAdd(wg_af_grad, grad_q4);
+                atomicAdd(wg_af_luma, uint(round(b00)));
+                atomicAdd(wg_af_cnt, 1u);
+            }
+        }
+    }
+
+    if (pc.compute_af != 0u) {
+        barrier();
+        if (gl_LocalInvocationID.x == 0u && gl_LocalInvocationID.y == 0u && wg_af_cnt > 0u) {
+            atomicAdd(stats[4], wg_af_grad);
+            atomicAdd(stats[5], wg_af_luma);
+            atomicAdd(stats[6], wg_af_cnt);
+        }
+    }
+}

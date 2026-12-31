@@ -61,6 +61,20 @@ enum {
 
 static int g_heap_fd = -1;
 static atomic_uint_fast64_t g_next_id = 1;
+static int g_ubwc_enabled = -1;
+
+static bool ubwc_is_enabled(void) {
+    if (g_ubwc_enabled < 0) {
+        char prop[PROP_VALUE_MAX] = {0};
+        if (__system_property_get("persist.elish618.ubwc", prop) > 0 && prop[0] == '0') {
+            g_ubwc_enabled = 0;
+        } else {
+            g_ubwc_enabled = 1;
+        }
+        ALOGI("UBWC 3.0 GPU/HWC compression: %s", g_ubwc_enabled ? "ENABLED" : "DISABLED");
+    }
+    return g_ubwc_enabled != 0;
+}
 
 typedef struct desc_info {
     char     name[128];
@@ -142,6 +156,10 @@ static bool desc_is_supported(const desc_info_t* d, elish618_layout_t* layout_ou
     elish618_layout_t* lo = layout_out ? layout_out : &tmp;
     if (elish618_calc_layout((uint32_t)d->width, (uint32_t)d->height,
                              (uint32_t)d->layer_count, d->format, d->usage, lo) != 0) return false;
+    if (ubwc_is_enabled()) {
+        elish618_try_enable_ubwc((uint32_t)d->width, (uint32_t)d->height,
+                                 (uint32_t)d->layer_count, d->usage, lo);
+    }
 
     /* K81A 的 Turnip 25.0.3 只支持采样 NV12、YV12，不提供外部 YUV 渲染目标。
      * 分配和 isSupported 必须一致，让调用者在选格式时回退，而非导入 EGL 后才失败。
@@ -272,8 +290,8 @@ static binder_status_t handle_allocate2(const AParcel* in, AParcel* out) {
         h->data[EH_STRIDE_BYTES] = (int)lo.stride_bytes;
         h->data[EH_FORMAT]       = lo.resolved_format;
         h->data[EH_FOURCC]       = (int)lo.fourcc;
-        h->data[EH_MOD_LO]       = 0;
-        h->data[EH_MOD_HI]       = 0;
+        h->data[EH_MOD_LO]       = (int)(uint32_t)(lo.modifier & 0xffffffffULL);
+        h->data[EH_MOD_HI]       = (int)(uint32_t)(lo.modifier >> 32);
         h->data[EH_USAGE_LO]     = (int)(uint32_t)(d.usage & 0xffffffffULL);
         h->data[EH_USAGE_HI]     = (int)(uint32_t)(d.usage >> 32);
         h->data[EH_SIZE_LO]      = (int)(uint32_t)(lo.total_size & 0xffffffffULL);

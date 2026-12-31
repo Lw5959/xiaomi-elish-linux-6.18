@@ -1,0 +1,19 @@
+From: elish-6.18 <elish@release>
+Subject: [PATCH] mm: raise elish zram0 swap table pre-allocation cap to 16 MiB for 8GB RAM models
+
+perfinit_bdsize_zram.conf 在 8GB 内存版小米平板 5 Pro (8+256) 启用 6G/8G
+内存扩展时将 zram0 设为 8192 MB (4096 簇 = 16 MiB 交换表)，超出此前 0049
+的 12 MiB 上限。将预分配上限放宽至 16 MiB，确保 6GB 与 8GB 内存版本在启用
+高档位内存扩展时均能完成 zram0 交换表预备。
+
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -3427,7 +3427,7 @@
+ 
+ 	/* 此时设备尚未发布，跳过已有表的保留簇。只在所有表都就绪时保留它们，
+ 	 * 避免内存紧张时为了换出一页又进入同步页分配。 */
+-	if (SWP_TABLE_USE_PAGE && nr_clusters <= (12UL << 20) / PAGE_SIZE &&
++	if (SWP_TABLE_USE_PAGE && nr_clusters <= (16UL << 20) / PAGE_SIZE &&
+ 	    si->bdev && !strcmp(si->bdev->bd_disk->disk_name, "zram0") &&
+ 	    of_machine_is_compatible("xiaomi,elish")) {
+ 		struct swap_cluster_info *ci;

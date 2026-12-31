@@ -57,7 +57,6 @@ vendor.xiaomi.sensor.communicate
 touchfeature-hal-1-0
 vendor.msm_irqbalance
 audioshell_service
-dms-hal-2-0
 airoha.anld-1-0
 vendor.gnss-2-1
 vendor.bluetooth-1-0-qti

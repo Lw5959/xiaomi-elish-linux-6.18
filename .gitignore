@@ -5,6 +5,7 @@ firmware/
 # 本地构建中间目录、交叉系统库与产物镜像
 build/
 dist/
+dist-ksu/
 *.img
 *.tar.xz
 *.tar.gz

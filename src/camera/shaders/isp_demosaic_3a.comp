@@ -1,0 +1,203 @@
+#version 450
+/*
+ * isp_demosaic_3a.comp — Adreno 650 Vulkan Compute GPU ISP 阶段 1
+ *
+ * 职责：
+ * 1. 直接在 GPU 解包 MIPI RAW10 (SGRBG10P / SBGGR10P)，消除 CPU 逐像素解包开销；
+ * 2. 预览模式 (mode=0) 做 2x2 Bayer 单元格合成半分辨率高信噪比图像并并行归约 3A (R/G/B) 统计；
+ * 3. 全分辨率拍照模式 (mode=1) 采用 5x5 Malvar-He-Cutler 边缘自适应高质量线性去马赛克；
+ * 4. 全浮点执行黑电平扣除、径向镜头阴影校正 (LSC)、高光保色白平衡 (AWB)、3x3 色彩校正矩阵 (CCM)、
+ *    C1 连续柔和肩部高光压缩与 sRGB OETF 伽马映射，输出 32 位对齐 RGBA8。
+ */
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer RawInput {
+    uint raw_u32[];
+};
+
+layout(std430, binding = 1) writeonly buffer RgbaOutput {
+    uint out_rgba[];
+};
+
+/* stats[0..2]=10bit R/G/B 线性累加和, stats[3]=统计像素数, stats[4..6]=AF 统计(阶段2写) */
+layout(std430, binding = 2) buffer StatsOutput {
+    uint stats[8];
+};
+
+layout(push_constant) uniform IspPass1Params {
+    uint raw_w;
+    uint raw_h;
+    uint raw_stride;
+    uint out_w;
+    uint out_h;
+    uint is_bggr;
+    uint mode;        /* 0: 1/2 预览 + 3A 统计, 1: 1:1 5x5 Malvar-He-Cutler 全尺寸去马赛克 */
+    float black_level;
+    float r_gain;
+    float b_gain;
+    float lsc_k1;
+    float lsc_k2;
+} pc;
+
+shared uint wg_sum_r;
+shared uint wg_sum_g;
+shared uint wg_sum_b;
+shared uint wg_cnt;
+
+uint read_u8(uint byte_off) {
+    uint word = raw_u32[byte_off >> 2u];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+float read_raw10(int x, int y) {
+    int cx = clamp(x, 0, int(pc.raw_w) - 1);
+    int cy = clamp(y, 0, int(pc.raw_h) - 1);
+    uint gx = uint(cx) >> 2u;
+    uint lane = uint(cx) & 3u;
+    uint base = uint(cy) * pc.raw_stride + gx * 5u;
+    uint msb = read_u8(base + lane);
+    uint lsb = (read_u8(base + 4u) >> (lane * 2u)) & 0x3u;
+    return float((msb << 2u) | lsb);
+}
+
+/* 柔和肩部高光压缩 + 过曝去饱和：白平衡/CCM 之后执行，避免亮高光通道截断产生青绿/品红镶边 */
+vec3 soft_highlight_rolloff(vec3 c) {
+    c = max(c, vec3(0.0));
+    float hi = max(c.r, max(c.g, c.b));
+    float lum = dot(c, vec3(0.299, 0.587, 0.114));
+    float desat = smoothstep(0.85, 1.35, hi) * 0.85;
+    c = mix(c, vec3(lum), desat);
+
+    const float knee = 0.76;
+    const float head = 1.0 - knee;
+    vec3 x = max(c - vec3(knee), vec3(0.0));
+    vec3 compressed = vec3(knee) + head * (x / (x + vec3(head)));
+    return mix(c, compressed, step(vec3(knee), c));
+}
+
+vec3 linear_to_srgb(vec3 c) {
+    c = clamp(c, vec3(0.0), vec3(1.0));
+    vec3 low = c * 12.92;
+    vec3 high = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.2)) - 0.055;
+    return mix(low, high, step(vec3(0.0031308), c));
+}
+
+/* 5x5 Malvar-He-Cutler 高质量边缘自适应 Bayer 去马赛克 */
+vec3 demosaic_malvar_5x5(int x, int y) {
+    float C  = read_raw10(x, y);
+    float N  = read_raw10(x, y - 1);
+    float S  = read_raw10(x, y + 1);
+    float W  = read_raw10(x - 1, y);
+    float E  = read_raw10(x + 1, y);
+    float NW = read_raw10(x - 1, y - 1);
+    float NE = read_raw10(x + 1, y - 1);
+    float SW = read_raw10(x - 1, y + 1);
+    float SE = read_raw10(x + 1, y + 1);
+    float N2 = read_raw10(x, y - 2);
+    float S2 = read_raw10(x, y + 2);
+    float W2 = read_raw10(x - 2, y);
+    float E2 = read_raw10(x + 2, y);
+
+    bool even_y = (y & 1) == 0;
+    bool even_x = (x & 1) == 0;
+    bool at_g = (pc.is_bggr == 0u) ? (even_y == even_x) : (even_y != even_x);
+
+    float r10, g10, b10;
+    if (at_g) {
+        g10 = C;
+        float diag = NW + NE + SW + SE;
+        float h_val = (5.0 * C + 4.0 * (W + E) - (diag + W2 + E2) + 0.5 * (N2 + S2)) * 0.125;
+        float v_val = (5.0 * C + 4.0 * (N + S) - (diag + N2 + S2) + 0.5 * (W2 + E2)) * 0.125;
+        bool h_is_r = (pc.is_bggr == 0u) ? even_y : !even_y;
+        r10 = h_is_r ? h_val : v_val;
+        b10 = h_is_r ? v_val : h_val;
+    } else {
+        float cross2 = N2 + S2 + W2 + E2;
+        g10 = (4.0 * C + 2.0 * (N + S + W + E) - cross2) * 0.125;
+        float other = (6.0 * C + 2.0 * (NW + NE + SW + SE) - 1.5 * cross2) * 0.125;
+        bool is_r = (pc.is_bggr == 0u) ? even_y : !even_y;
+        r10 = is_r ? C : other;
+        b10 = is_r ? other : C;
+    }
+    return clamp(vec3(r10, g10, b10), vec3(0.0), vec3(1023.0));
+}
+
+void main() {
+    if (pc.mode == 0u) {
+        if (gl_LocalInvocationID.x == 0u && gl_LocalInvocationID.y == 0u) {
+            wg_sum_r = 0u;
+            wg_sum_g = 0u;
+            wg_sum_b = 0u;
+            wg_cnt = 0u;
+        }
+        barrier();
+    }
+
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    bool in_bounds = (gx < pc.out_w && gy < pc.out_h);
+
+    if (in_bounds) {
+        vec3 rgb10;
+        if (pc.mode == 0u) {
+            int x0 = int(gx * 2u);
+            int y0 = int(gy * 2u);
+            float c00 = read_raw10(x0, y0);
+            float c01 = read_raw10(x0 + 1, y0);
+            float c10 = read_raw10(x0, y0 + 1);
+            float c11 = read_raw10(x0 + 1, y0 + 1);
+            if (pc.is_bggr == 0u) {
+                rgb10 = vec3(c01, 0.5 * (c00 + c11), c10);
+            } else {
+                rgb10 = vec3(c11, 0.5 * (c01 + c10), c00);
+            }
+        } else {
+            rgb10 = demosaic_malvar_5x5(int(gx), int(gy));
+        }
+
+        /* 扣除黑电平；3A 统计剔除过曝满阱像素，防止室内顶灯拖偏白平衡或引起曝光闪烁 */
+        vec3 lin10 = max(rgb10 - vec3(pc.black_level), vec3(0.0));
+        if (pc.mode == 0u && ((gx & 1u) == 0u) && ((gy & 1u) == 0u)) {
+            float raw_max = max(rgb10.r, max(rgb10.g, rgb10.b));
+            if (raw_max < 960.0) {
+                atomicAdd(wg_sum_r, uint(lin10.r));
+                atomicAdd(wg_sum_g, uint(lin10.g));
+                atomicAdd(wg_sum_b, uint(lin10.b));
+                atomicAdd(wg_cnt, 1u);
+            }
+        }
+
+        float inv_range = 1.0 / max(1.0, 1023.0 - pc.black_level);
+        vec3 rgb = lin10 * inv_range;
+
+        /* 径向镜头阴影校正 (LSC)：温和补偿边缘暗角而不放大极限四角噪声 */
+        vec2 nuv = (vec2(float(gx) + 0.5, float(gy) + 0.5) / vec2(float(pc.out_w), float(pc.out_h))) * 2.0 - 1.0;
+        float r2 = dot(nuv, nuv);
+        float lsc = 1.0 + pc.lsc_k1 * r2 + pc.lsc_k2 * r2 * r2;
+        rgb *= lsc;
+
+        /* 先完整施加白平衡增益，过曝高光的保色去饱和交由 CCM 后的 soft_highlight_rolloff 处理 */
+        rgb *= vec3(pc.r_gain, 1.0, pc.b_gain);
+
+        /* 3x3 传感器到 sRGB 色彩校正矩阵 (行和严格为 1.0，保持中性灰白平衡) */
+        vec3 ccm;
+        ccm.r = ( 346.0 * rgb.r -  66.0 * rgb.g -  24.0 * rgb.b) * (1.0 / 256.0);
+        ccm.g = ( -38.0 * rgb.r + 332.0 * rgb.g -  38.0 * rgb.b) * (1.0 / 256.0);
+        ccm.b = ( -18.0 * rgb.r -  74.0 * rgb.g + 348.0 * rgb.b) * (1.0 / 256.0);
+        ccm = max(ccm, vec3(0.0));
+
+        vec3 srgb = linear_to_srgb(soft_highlight_rolloff(ccm));
+        out_rgba[gy * pc.out_w + gx] = packUnorm4x8(vec4(srgb, 1.0));
+    }
+
+    if (pc.mode == 0u) {
+        barrier();
+        if (gl_LocalInvocationID.x == 0u && gl_LocalInvocationID.y == 0u && wg_cnt > 0u) {
+            atomicAdd(stats[0], wg_sum_r);
+            atomicAdd(stats[1], wg_sum_g);
+            atomicAdd(stats[2], wg_sum_b);
+            atomicAdd(stats[3], wg_cnt);
+        }
+    }
+}

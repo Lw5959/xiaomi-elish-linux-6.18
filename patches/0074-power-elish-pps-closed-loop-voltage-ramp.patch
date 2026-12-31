@@ -1,0 +1,211 @@
+From: elish-6.18 <elish@release>
+Subject: [PATCH] power: elish: closed-loop PPS voltage ramp and SMB5 restore on stop
+
+修复插原装 67W PPS 充电头进入双电荷泵直充后电流掉回 ~846mA (~3.6W) 的根因：
+1. 2:1 电荷泵为定比直充，此前固定请求 V_pps = 2*Vbat + 260mV 未补偿线阻与内阻压降；
+   改为 500ms 真实 IBUS + 最大 VBAT 闭环步进调压（+120/+60/+20mV 升压推满功率，
+   >=4.425V 平滑回压 CV 控流，严守 <=4.45V 红线与主/从泵软 OCP 余量）。
+2. elish_cp_stop_pps() 退出直充后立刻同步恢复 PM8150B SMB5 的 2800mA ICL / 3000mA FCC，
+   并增加顶压低流防僵死退避与 10s 限频功率遥测日志。
+
+--- a/drivers/power/supply/elish_chargepump_mon.c
++++ b/drivers/power/supply/elish_chargepump_mon.c
+@@ -95,9 +95,11 @@
+ /* PPS 闭环安全边界 */
+ #define ELISH_CP_VBAT_MIN_MV		3400
+ #define ELISH_CP_VBAT_START_MAX_MV	4380
++#define ELISH_CP_CV_TARGET_MV		4425	/* 闭环恒压收尾目标，留 25mV 余量严守 <=4.45V */
+ #define ELISH_CP_VBAT_STOP_MV		4450
+ #define ELISH_CP_TBAT_MIN_DECIC		100	/* 10.0 C */
+-#define ELISH_CP_TBAT_COOL_DECIC	390	/* 39.0 C 温控降流阈值 */
++#define ELISH_CP_TBAT_MID_DECIC		370	/* 37.0 C 一档温控降流阈值 */
++#define ELISH_CP_TBAT_COOL_DECIC	390	/* 39.0 C 二档温控降流阈值 */
+ #define ELISH_CP_TBAT_MAX_DECIC		430	/* 43.0 C */
+ #define ELISH_CP_TDIE_MAX_DECIC		850	/* 85.0 C */
+ #define ELISH_CP_PPS_MIN_MV		7600
+@@ -105,11 +107,15 @@
+ #define ELISH_CP_PPS_INIT_MA		2000
+ #define ELISH_CP_PPS_STEP_MA		200
+ #define ELISH_CP_PPS_MAX_MA		6000	/* 11V * 6A ≈ 66W */
++#define ELISH_CP_PPS_MID_MA		4500
+ #define ELISH_CP_PPS_WARM_MA		3500
++#define ELISH_CP_PUMP_M_MAX_MA		3300	/* 主泵软限流（硬件 OCP=3750mA） */
++#define ELISH_CP_PUMP_S_MAX_MA		3100	/* 从泵软限流（硬件 OCP=3500mA） */
+ #define ELISH_CP_SLAVE_ON_MA		2200
+-#define ELISH_CP_POLL_MS		1500
++#define ELISH_CP_POLL_MS		500
+ #define ELISH_CP_IDLE_POLL_MS		3000
+ #define ELISH_CP_PPS_KEEPALIVE_MS	6000
++#define ELISH_CP_LOG_INTERVAL_MS	10000
+ 
+ /*
+  * PM8150B SMB5 主充寄存器与安全边界（严格对齐原厂 elish DTBO）：
+@@ -201,7 +207,9 @@
+ 	int req_mv;
+ 	int req_ma;
+ 	int low_curr_cnt;
++	int low_vbus_cnt;
+ 	unsigned long last_pps_req_jiffies;
++	unsigned long last_log_jiffies;
+ 	struct regmap *smb5_regmap;
+ 	bool smb5_warm_paused;
+ 	bool smb5_retrig_done;
+@@ -685,8 +693,18 @@
+ 	master->req_mv = 0;
+ 	master->req_ma = 0;
+ 	master->low_curr_cnt = 0;
++	master->low_vbus_cnt = 0;
+ 	master->last_pps_req_jiffies = 0;
++	master->last_log_jiffies = 0;
+ 	elish_cp_set_pps_awake(master, false);
++	if (tcpm) {
++		union power_supply_propval st_on = {};
++		int vmin_mv = 0, vmax_mv = 0, tmin = 250, tmax = 250;
++		bool on = (power_supply_get_property(tcpm, POWER_SUPPLY_PROP_ONLINE, &st_on) == 0 &&
++			   st_on.intval > 0);
++		if (read_dual_battery_raw(&vmin_mv, &vmax_mv, &tmin, &tmax) == 0)
++			elish_smb5_sync_jeita(master, tcpm, on, vmax_mv, tmin, tmax);
++	}
+ }
+ 
+ static void elish_cp_pps_work(struct work_struct *work)
+@@ -696,8 +714,8 @@
+ 	union power_supply_propval online = {}, vmax = {}, cmax = {}, setv = {};
+ 	int vbat_mv = 0, tbat = 250, target_mv, target_ma, max_ma;
+ 	int vbat_min_mv = 0, tbat_min = 250;
+-	int ibus_m_ua = 0, ibus_s_ua = 0;
+-	int total_ibus;
++	int ibus_m_ua = 0, ibus_s_ua = 0, ibus_m = 0, ibus_s = 0;
++	int total_ibus, v_min_mv, v_max_mv, step_mv = 0;
+ 	unsigned long next_ms = ELISH_CP_IDLE_POLL_MS;
+ 
+ 	mutex_lock(&cp->lock);
+@@ -859,21 +877,60 @@
+ 	max_ma = min(ELISH_CP_PPS_MAX_MA, cmax.intval / 50000 * 50);
+ 	if (tbat >= ELISH_CP_TBAT_COOL_DECIC)
+ 		max_ma = min(max_ma, ELISH_CP_PPS_WARM_MA);
+-
+-	target_mv = clamp((vbat_mv * 2) + 260, ELISH_CP_PPS_MIN_MV, ELISH_CP_PPS_MAX_MV);
+-	target_mv = min(target_mv, vmax.intval / 1000);
++	else if (tbat >= ELISH_CP_TBAT_MID_DECIC)
++		max_ma = min(max_ma, ELISH_CP_PPS_MID_MA);
++
++	v_min_mv = max(ELISH_CP_PPS_MIN_MV, (vbat_mv * 2) + 100);
++	v_max_mv = min(min(vmax.intval / 1000, ELISH_CP_PPS_MAX_MV), (vbat_mv * 2) + 2400);
++	if (v_max_mv < v_min_mv)
++		v_max_mv = v_min_mv;
++
++	/*
++	 * 2:1 电荷泵是定比直充，必须按实测 IBUS 与双电芯最大 VBAT 闭环步进调压，
++	 * 才能克服线阻与芯片内阻压降推出真实高功率，同时在 4.425V 平滑 CV 限流严守 <=4.45V。
++	 */
++	if (!cp->cp_active) {
++		target_mv = clamp((vbat_mv * 2) + 300, v_min_mv, v_max_mv);
++		target_ma = max_ma;
++	} else {
++		if (elish_cp_read_ibus_ua(cp, &ibus_m_ua) ||
++		    elish_cp_read_ibus_ua(g_bq_slave, &ibus_s_ua)) {
++			elish_cp_stop_pps(cp, tcpm, "pump current unavailable");
++			goto out_put;
++		}
++		ibus_m = max(ibus_m_ua, 0) / 1000;
++		ibus_s = max(ibus_s_ua, 0) / 1000;
++		total_ibus = ibus_m + ibus_s;
++
++		if (vbat_mv >= 4440) {
++			step_mv = -60;
++		} else if (vbat_mv >= ELISH_CP_CV_TARGET_MV) {
++			step_mv = -20;
++		} else if (total_ibus > max_ma + 150 ||
++			   ibus_m > ELISH_CP_PUMP_M_MAX_MA ||
++			   ibus_s > ELISH_CP_PUMP_S_MAX_MA) {
++			step_mv = -40;
++		} else if (total_ibus > max_ma + 50 ||
++			   ibus_m > ELISH_CP_PUMP_M_MAX_MA - 150 ||
++			   ibus_s > ELISH_CP_PUMP_S_MAX_MA - 150) {
++			step_mv = -20;
++		} else if (total_ibus < max_ma - 200 && vbat_mv < 4415) {
++			int deficit = max_ma - total_ibus;
++
++			step_mv = (deficit >= 1500) ? 120 : ((deficit >= 600) ? 60 : 20);
++		} else {
++			step_mv = 0;
++		}
++		target_mv = clamp(cp->req_mv + step_mv, v_min_mv, v_max_mv);
++		target_ma = max_ma;
++	}
+ 	target_mv = (target_mv / 20) * 20;
+-
+-	if (cp->req_ma < max_ma)
+-		target_ma = min(cp->req_ma + ELISH_CP_PPS_STEP_MA, max_ma);
+-	else
+-		target_ma = max_ma;
+ 
+ 	/*
+ 	 * USB-PD 3.0 要求 PPS 模式下每 <=10s 续发一次请求；
+-	 * 电流与电压进入稳态后每 6s 续发一次电压请求以维持 PPS 合同。
++	 * 电压变化时立刻下发，稳态期间每 6s 续发一次电压请求以维持 PPS 合同。
+ 	 */
+-	if (abs(target_mv - cp->req_mv) >= 40 || !cp->cp_active ||
++	if (target_mv != cp->req_mv || !cp->cp_active ||
+ 	    (cp->cp_active &&
+ 	     time_after_eq(jiffies,
+ 			   cp->last_pps_req_jiffies +
+@@ -896,30 +953,47 @@
+ 		cp->last_pps_req_jiffies = jiffies;
+ 	}
+ 
+-	/* 刷新双电荷泵 5s 看门狗并控制主/从并联开启 */
++	/* 刷新双电荷泵 5s 看门狗并并联开启主/从双泵以减半内阻与发热 */
+ 	if (bq2597x_kick_wd(cp) || bq2597x_kick_wd(g_bq_slave) ||
+ 	    (!cp->cp_active && bq2597x_set_chg_en(cp, true)) ||
+ 	    bq2597x_set_chg_en(g_bq_slave, target_ma >= ELISH_CP_SLAVE_ON_MA)) {
+ 		elish_cp_stop_pps(cp, tcpm, "pump control failed");
+ 		goto out_put;
+ 	}
+-	cp->cp_active = true;
+-
+-	/* 监测实际输入电流，满充尾段电流过低自动退出直充转普通 PD 收尾 */
+-	if (elish_cp_read_ibus_ua(cp, &ibus_m_ua) ||
+-	    elish_cp_read_ibus_ua(g_bq_slave, &ibus_s_ua)) {
+-		elish_cp_stop_pps(cp, tcpm, "pump current unavailable");
++	if (!cp->cp_active) {
++		cp->cp_active = true;
++		cp->last_log_jiffies = 0;
++		next_ms = ELISH_CP_POLL_MS;
+ 		goto out_put;
+ 	}
+-	total_ibus = (max(ibus_m_ua, 0) + max(ibus_s_ua, 0)) / 1000;
+-
+-	if (vbat_mv >= 4350 && total_ibus < 700) {
++
++	/* 限频输出 10s 遥测便于核查真实功率与 CV 控压行为 */
++	if (!cp->last_log_jiffies ||
++	    time_after_eq(jiffies,
++			  cp->last_log_jiffies + msecs_to_jiffies(ELISH_CP_LOG_INTERVAL_MS))) {
++		dev_info(&cp->client->dev,
++			 "PPS loop: req=%dmV/%dmA ibus=%d+%d=%dmA (~%dW) vbat=%dmV tbat=%ddC\n",
++			 cp->req_mv, cp->req_ma, ibus_m, ibus_s, total_ibus,
++			 (cp->req_mv * total_ibus) / 1000000, vbat_mv, tbat);
++		cp->last_log_jiffies = jiffies;
++	}
++
++	/* 满充尾段电流过低或顶压仍无电流时自动退出直充并立刻恢复 SMB5 普通 PD 充电 */
++	if (vbat_mv >= 4380 && total_ibus < 700) {
+ 		if (++cp->low_curr_cnt >= 6) {
+ 			elish_cp_stop_pps(cp, tcpm, "taper current reached");
+ 			goto out_put;
+ 		}
+ 	} else {
+ 		cp->low_curr_cnt = 0;
++	}
++	if (cp->req_mv >= v_max_mv - 40 && total_ibus < 500) {
++		if (++cp->low_vbus_cnt >= 10) {
++			elish_cp_stop_pps(cp, tcpm, "pump current too low");
++			goto out_put;
++		}
++	} else {
++		cp->low_vbus_cnt = 0;
+ 	}
+ 
+ 	next_ms = ELISH_CP_POLL_MS;

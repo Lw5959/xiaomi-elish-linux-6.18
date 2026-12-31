@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	releaseBase   = "elish-OS4.0.6.0.XPYCNXM-6.18.32-v5"
-	releaseFormal = "elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v5"
+	releaseBase   = "elish-OS4.0.6.0.XPYCNXM-6.18.32-v6"
+	releaseFormal = "elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v6"
 )
 
 // 核对 boot.img / boot_noroot.img 中新增的 FunctionFS USB 规则覆盖与仓库源码一致。

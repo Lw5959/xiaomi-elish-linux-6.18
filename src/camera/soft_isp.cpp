@@ -40,8 +40,8 @@ void init_sensor_ae_controls(int sensor_fd, IspState &isp) {
     if (ioctl(sensor_fd, VIDIOC_QUERYCTRL, &qexp) == 0 && qexp.maximum > qexp.minimum) {
         isp.min_exp = std::max(16, qexp.minimum);
         isp.max_exp = qexp.maximum;
-        /* 初始快门控制在半程 (~1/60s)，防止刚开相机时室内手持糊片 */
-        isp.cur_exp = std::clamp(qexp.maximum / 2, isp.min_exp, isp.max_exp);
+        /* 初始快门对齐 50Hz 工频 20ms (0.60*max_exp)，防止刚开相机时室内 LED/灯管频闪 */
+        isp.cur_exp = std::clamp((int32_t)lround((double)qexp.maximum * 0.60), isp.min_exp, isp.max_exp);
         struct v4l2_control c { V4L2_CID_EXPOSURE, isp.cur_exp };
         ioctl(sensor_fd, VIDIOC_S_CTRL, &c);
     }
@@ -50,7 +50,7 @@ void init_sensor_ae_controls(int sensor_fd, IspState &isp) {
     if (ioctl(sensor_fd, VIDIOC_QUERYCTRL, &qgain) == 0 && qgain.maximum > qgain.minimum) {
         isp.min_gain = std::max(16, qgain.minimum);
         isp.max_gain = qgain.maximum;
-        isp.cur_gain = std::clamp(qgain.minimum * 2, isp.min_gain, isp.max_gain);
+        isp.cur_gain = std::clamp(qgain.minimum * 4, isp.min_gain, isp.max_gain);
         struct v4l2_control c { V4L2_CID_ANALOGUE_GAIN, isp.cur_gain };
         ioctl(sensor_fd, VIDIOC_S_CTRL, &c);
     }
@@ -227,7 +227,7 @@ void update_contrast_af(ElishCameraDevice *dev, const camera_metadata_t *res_met
                         bool got_hw_frame, const std::vector<uint8_t> &rgb_frame,
                         uint32_t rgb_w, uint32_t rgb_h,
                         uint8_t &af_state, uint8_t &lens_state) {
-    static const int32_t kCoarseDacs[9] = {100, 180, 260, 340, 420, 500, 600, 720, 860};
+    static const int32_t kCoarseDacs[9] = {120, 200, 280, 360, 440, 520, 620, 720, 800};
     static const int32_t kFineOffsets[7] = {-45, -30, -15, 0, 15, 30, 45};
 
     camera_metadata_ro_entry_t trig {};
@@ -236,15 +236,23 @@ void update_contrast_af(ElishCameraDevice *dev, const camera_metadata_t *res_met
     bool trig_cancel = (find_camera_metadata_ro_entry(res_meta, ACAMERA_CONTROL_AF_TRIGGER, &trig) == 0 &&
                         trig.count > 0 && trig.data.u8[0] == ACAMERA_CONTROL_AF_TRIGGER_CANCEL);
 
+    auto read_sharpness = [&](double *out_luma) -> double {
+        if (dev->gpu_af_valid) {
+            if (out_luma) *out_luma = dev->gpu_af_luma;
+            return dev->gpu_af_sharpness;
+        }
+        return measure_center_sharpness(rgb_frame, rgb_w, rgb_h, out_luma);
+    };
+
     if (dev->cam_id == 0 && dev->lens_fd >= 0 && get_prop_int("persist.elish618.cam0.focus", -1) < 0) {
         bool passive_retrigger = false;
         if (!dev->af_scanning && !dev->af_locked && got_hw_frame &&
-            dev->isp.frame_idx > dev->af_last_scan_frame + 75 && (dev->isp.frame_idx % 8 == 0)) {
+            dev->isp.frame_idx > dev->af_last_scan_frame + 150 && (dev->isp.frame_idx % 12 == 0)) {
             double cur_luma = 0.0;
-            double cur_sc = measure_center_sharpness(rgb_frame, rgb_w, rgb_h, &cur_luma);
+            double cur_sc = read_sharpness(&cur_luma);
             if (dev->af_ref_sharpness > 1.0 &&
-                (fabs(cur_sc - dev->af_ref_sharpness) > dev->af_ref_sharpness * 0.28 ||
-                 fabs(cur_luma - dev->af_ref_luma) > std::max(14.0, dev->af_ref_luma * 0.25))) {
+                (fabs(cur_sc - dev->af_ref_sharpness) > dev->af_ref_sharpness * 0.35 ||
+                 fabs(cur_luma - dev->af_ref_luma) > std::max(18.0, dev->af_ref_luma * 0.35))) {
                 passive_retrigger = true;
             }
         }
@@ -254,7 +262,7 @@ void update_contrast_af(ElishCameraDevice *dev, const camera_metadata_t *res_met
             dev->af_fine_stage = false;
             dev->af_locked = false;
             dev->af_active_trigger = false;
-        } else if (trig_start || (!dev->af_scanning && (dev->isp.frame_idx == 5 || passive_retrigger))) {
+        } else if (trig_start || (!dev->af_scanning && (dev->isp.frame_idx == 24 || passive_retrigger))) {
             dev->af_scanning = true;
             dev->af_fine_stage = false;
             dev->af_active_trigger = trig_start;
@@ -267,7 +275,7 @@ void update_contrast_af(ElishCameraDevice *dev, const camera_metadata_t *res_met
             if (dev->af_settle > 0) {
                 --dev->af_settle;
             } else if (!dev->af_fine_stage) {
-                double sc = measure_center_sharpness(rgb_frame, rgb_w, rgb_h);
+                double sc = read_sharpness(nullptr);
                 if (sc > dev->af_best_score) {
                     dev->af_best_score = sc;
                     dev->af_best_dac = kCoarseDacs[dev->af_step_idx];
@@ -286,7 +294,7 @@ void update_contrast_af(ElishCameraDevice *dev, const camera_metadata_t *res_met
                 }
             } else {
                 double mean_l = 0.0;
-                double sc = measure_center_sharpness(rgb_frame, rgb_w, rgb_h, &mean_l);
+                double sc = read_sharpness(&mean_l);
                 int32_t cur_dac = std::clamp(dev->af_fine_center + kFineOffsets[dev->af_step_idx],
                                              dev->focus_min, dev->focus_max);
                 if (sc > dev->af_best_score) {

@@ -30,6 +30,9 @@ fi
 
 echo 0 > /sys/fs/selinux/enforce 2>/dev/null || setenforce 0 2>/dev/null || true
 
+# 统一将主线 DRM 渲染节点标记为 gpu_device（与原厂 /dev/kgsl-3d0 相同），消除应用/游戏访问时的 SELinux avc 拒绝
+chcon u:object_r:gpu_device:s0 /dev/dri/renderD128 2>/dev/null || true
+
 # 挂载 tracefs 供 SurfaceFlinger / libhwui / SystemUI 帧调度无锁打点，消除打开失败的系统调用开销
 mkdir -p /sys/kernel/tracing 2>/dev/null || true
 if ! mount | grep -q " /sys/kernel/tracing "; then
@@ -206,6 +209,9 @@ if [ -f "$bt_policy" ] && [ -f /vendor/lib64/hw/audio.bluetooth.default.so ]; th
   fi
 fi
 
+# 原厂 /vendor/etc/audio_effects.xml 保留原样（libhwdap.so 搭配已恢复的 dms-hal-2-0 可正常注册
+# DAP_offload/DAP_game/VQE 与 MiSound，确保「音质音效」页面无崩溃打开）。
+
 # 只允许电脑端显式清空安装初始化 userdata 和 metadata，避免第二阶段自动格式化。
 # 同一份临时 fstab 也要保留主线 USB 磁盘路径，不改写 vendor 分区。
 usb_fstab=/vendor/etc/fstab.qcom
@@ -252,7 +258,6 @@ for vf in \
   /vendor/etc/vintf/manifest/*neuralnetworks*.xml \
   /vendor/etc/vintf/manifest/*gnss*.xml \
   /vendor/etc/vintf/manifest/*c2*.xml \
-  /vendor/etc/vintf/manifest/*dolby*.xml \
   /vendor/etc/vintf/manifest/android.hardware.wifi@1.0-service.xml \
   /vendor/etc/vintf/manifest/*cit*.xml \
   /vendor/etc/vintf/manifest/*mfidoca*.xml \
@@ -277,6 +282,12 @@ done
 if [ -f /debug_ramdisk/vulkan.adreno.so ]; then
   cp /debug_ramdisk/vulkan.adreno.so /dev/elish618_ov/hw64_u/vulkan.adreno.so
   chmod 0644 /dev/elish618_ov/hw64_u/vulkan.adreno.so
+  chcon u:object_r:vendor_file:s0 /dev/elish618_ov/hw64_u/vulkan.adreno.so 2>/dev/null || true
+fi
+if [ -f /debug_ramdisk/vulkan32.adreno.so ]; then
+  cp /debug_ramdisk/vulkan32.adreno.so /dev/elish618_ov/hw32_u/vulkan.adreno.so
+  chmod 0644 /dev/elish618_ov/hw32_u/vulkan.adreno.so
+  chcon u:object_r:vendor_file:s0 /dev/elish618_ov/hw32_u/vulkan.adreno.so 2>/dev/null || true
 fi
 if [ -f /debug_ramdisk/mapper64.elish618.so ]; then
   cp /debug_ramdisk/mapper64.elish618.so /dev/elish618_ov/hw64_u/mapper.elish618.so
@@ -327,7 +338,10 @@ fi
 
 if mount -t overlay overlay -o lowerdir=/vendor/lib/hw,upperdir=/dev/elish618_ov/hw32_u,workdir=/dev/elish618_ov/hw32_w /vendor/lib/hw 2>/dev/kmsg; then
   chmod 0755 /vendor/lib/hw
-  logk "overlayfs mounted /vendor/lib/hw (32-bit mapper.elish618.so, mode 0755)"
+  logk "overlayfs mounted /vendor/lib/hw (32-bit Turnip + mapper.elish618.so, mode 0755)"
+else
+  logk "overlayfs /vendor/lib/hw failed, falling back to bind-mount"
+  [ -f /debug_ramdisk/vulkan32.adreno.so ] && mount -o bind /debug_ramdisk/vulkan32.adreno.so /vendor/lib/hw/vulkan.adreno.so 2>/dev/kmsg
 fi
 
 # 在 zygote64 启动前挂载 GLESv2/v3 着色器属性垫片（修正 MIUIWeather 未指定 layout(location) 的夜空 2x2 象限错位）

@@ -1,0 +1,622 @@
+From: elish-6.18 <elish@release>
+Subject: [PATCH] power: elish: fix PM8150B SMB5 1.5A cap, BQ2597x/SC8551 OCP/OVP registers, and LN8000 batch support
+
+修复导致充电卡在 ~10W 及双泵 67W PPS 异常退出的三处底层缺陷：
+1. PM8150B SMB5 主充：将正常温区 FCC (0x1061) 从 1500mA 提升至原厂 3000mA
+   （PPS 直充期间自动降至 500mA 避免与 2:1 电荷泵争流发热），并按 TCPM 协商电流
+   动态编程 USBIN_CURRENT_LIMIT_CFG_REG (0x1370, 500..2800mA; PPS 期间 100mA)
+   及 SW_OVERRIDE_HC_MODE，解除默认 1500mA 输入限流；严格保持 4.45V 浮充上限与 JEITA 保护。
+2. BQ25970 / SC8551 / SC8551A 寄存器编码对齐官方 elish-r-oss bq25970_reg.h：
+   BAT_OVP (0x00) = 0x2b (4550mV, 25mV/step), BUS_OVP (0x06) = 0x79 (12000mV),
+   BUS_OCP (0x08, mask 0x8f) = 0x0b (3750mA 主) / 0x0a (3500mA 从, 250mA/step，修复此前
+   误写 0x32 被截断为 0x02=1500mA 导致从泵秒触发 OCP 关断的问题），关闭未接的
+   BAT_OCP/BAT_UCP/TSBUS/TSBAT/TDIE 硬故障位并清除上电锁存标志。
+3. LionSemi LN8000 混料批次：修正 LN8000_REG_SYS_STS (0x03, BIT(2))，补齐原厂
+   OVP/OCP/ADC/2:1 直充控制与主充 JEITA/USBIN ICL/qcom-battery/usb 节点注册，
+   不再跳过 LN8000 批次机器。
+
+--- a/drivers/power/supply/elish_chargepump_mon.c
++++ b/drivers/power/supply/elish_chargepump_mon.c
+@@ -30,13 +30,21 @@
+ #include <linux/regmap.h>
+ #include <linux/workqueue.h>
+ 
+-/* BQ25970 / SC8551 寄存器定义 */
+-#define BQ2597X_REG_BAT_OVP		0x00	/* 3500mV + val*10mV, bit7=disable */
+-#define BQ2597X_REG_BUS_OVP		0x06	/* 6000mV + val*50mV, bit7=disable */
+-#define BQ2597X_REG_BUS_OCP		0x08	/* 1000mA + val*50mA, bit7=disable */
++/* BQ25970 / SC8551 / SC8551A 寄存器定义（对齐小米 elish-r-oss bq25970_reg.h） */
++#define BQ2597X_REG_BAT_OVP		0x00	/* 3475mV + (val & 0x3f)*25mV, bit7=disable */
++#define BQ2597X_BAT_OVP_4550MV		0x2b	/* (4550 - 3475) / 25 = 43 */
++#define BQ2597X_REG_BAT_OCP		0x02	/* bit7=BAT_OCP_DIS */
++#define BQ2597X_REG_BAT_UCP		0x04	/* bit7=BAT_UCP_DIS */
++#define BQ2597X_REG_BUS_OVP		0x06	/* 5950mV + (val & 0x7f)*50mV, bit7=disable */
++#define BQ2597X_BUS_OVP_12000MV		0x79	/* (12000 - 5950) / 50 = 121 */
++#define BQ2597X_REG_BUS_OCP		0x08	/* 1000mA + (val & 0x0f)*250mA, bit7=disable */
++#define BQ2597X_BUS_OCP_MASK		0x8f	/* 保留 bit6:4 (IBUS_UCP_RISE_MASK/FALL_FLAG) */
++#define BQ2597X_BUS_OCP_3750MA		0x0b	/* master: 1000 + 11*250 = 3750mA */
++#define BQ2597X_BUS_OCP_3500MA		0x0a	/* slave:  1000 + 10*250 = 3500mA */
+ #define BQ2597X_REG_REG_CTRL		0x0b	/* bit7=REG_RST, bit2=WD_DIS, bit1:0=WD(00=0.5s,01=1s,10=5s,11=30s) */
+-#define BQ2597X_REG_CHG_CTRL		0x0c	/* bit7=CHG_EN, bit6:5=FSW */
++#define BQ2597X_REG_CHG_CTRL		0x0c	/* bit7=CHG_EN, bit2=TSBUS_DIS, bit1=TSBAT_DIS, bit0=TDIE_DIS */
+ #define BQ2597X_CHG_EN_MASK		BIT(7)
++#define BQ2597X_THERM_FLT_DIS_MASK	0x07
+ #define BQ2597X_REG_FLT_STAT		0x10
+ #define BQ2597X_REG_FLT_FLAG		0x11	/* OVP/OCP/TS/TDIE 故障标志 */
+ #define BQ2597X_REG_PART_INFO		0x13
+@@ -52,11 +60,37 @@
+ #define BQ2597X_REG_VBAT_ADC1		0x1e	/* 1 mV/LSB */
+ #define BQ2597X_REG_TDIE_ADC1		0x26	/* 0x24 是 TSBAT，TDIE 为 0.5°C/LSB */
+ 
+-/* LN8000 只读寄存器 */
++/* LN8000 寄存器定义（对齐小米 elish-r-oss ln8000_charger.h/.c） */
+ #define LN8000_REG_DEVICE_ID		0x00
+ #define LN8000_DEVICE_ID_VAL		0x42
+-#define LN8000_REG_SYS_STS		0x02
+-#define LN8000_SYS_STS_SWITCHING_MASK	BIT(1)
++#define LN8000_REG_SYS_STS		0x03
++#define LN8000_SYS_STS_SWITCHING_MASK	BIT(2)
++#define LN8000_REG_SAFETY_STS		0x04
++#define LN8000_MASK_TEMP_MAX_STS	BIT(6)
++#define LN8000_REG_FAULT1_STS		0x05
++#define LN8000_FAULT1_FATAL_MASK	(BIT(6) | BIT(3) | BIT(1)) /* VBAT_OV | VAC_OV | VIN_OV */
++#define LN8000_REG_FAULT2_STS		0x06
++#define LN8000_MASK_IIN_OC_DETECTED	BIT(7)
++#define LN8000_REG_ADC01_STS		0x09	/* IIN */
++#define LN8000_REG_ADC03_STS		0x0b	/* VIN */
++#define LN8000_REG_ADC07_STS		0x0f	/* DIETEMP */
++#define LN8000_REG_IIN_CTRL		0x1b	/* 50 mA/step */
++#define LN8000_IIN_MASTER_REG		0x3e	/* (3800 - 700) / 50 = 62 -> 3.8A OCP */
++#define LN8000_IIN_SLAVE_REG		0x38	/* (3500 - 700) / 50 = 56 -> 3.5A OCP */
++#define LN8000_REG_REGULATION_CTRL	0x1c
++#define LN8000_REG_SYS_CTRL		0x1e	/* bit7:4=FSW, bit3=STANDBY_EN, bit2=REV_IIN_DET, bit0=EN_1TO1 */
++#define LN8000_SYS_CTRL_STANDBY_BIT	BIT(3)
++#define LN8000_SYS_CTRL_EN_1TO1_BIT	BIT(0)
++#define LN8000_REG_GLITCH_CTRL		0x20	/* bit3:2=VAC_OVP (2=12V) */
++#define LN8000_REG_FAULT_CTRL		0x21
++#define LN8000_REG_ADC_CTRL		0x23
++#define LN8000_REG_ADC_CFG		0x24
++#define LN8000_REG_RECOVERY_CTRL	0x25
++#define LN8000_REG_TIMER_CTRL		0x26	/* bit7=WDT_EN, bit1=PAUSE_ADC_UPDATE */
++#define LN8000_REG_THRESHOLD_CTRL	0x27
++#define LN8000_REG_V_FLOAT_CTRL		0x28	/* 3725mV + val*5mV; 4460mV -> 4550mV OVP */
++#define LN8000_VFLOAT_4460MV_REG	0x93
++#define LN8000_REG_CHARGE_CTRL		0x29
+ 
+ /* PPS 闭环安全边界 */
+ #define ELISH_CP_VBAT_MIN_MV		3400
+@@ -92,10 +126,22 @@
+ #define ELISH_SMB5_CHGR_FV_CFG_REG	0x1070	/* 3600 mV + val * 10 mV */
+ #define ELISH_SMB5_CHGR_RCHG_MSB_REG	0x107e	/* VBAT_TO_VRAW_ADC(mv) 大端 */
+ #define ELISH_SMB5_CHGR_RCHG_LSB_REG	0x107f
++#define ELISH_SMB5_CMD_ICL_OVERRIDE_REG	0x1342
++#define ELISH_SMB5_ICL_OVERRIDE_BIT	BIT(0)
++#define ELISH_SMB5_USBIN_LOAD_CFG_REG	0x1365
++#define ELISH_SMB5_ICL_AFTER_APSD_BIT	BIT(4)
++#define ELISH_SMB5_USBIN_ICL_OPTIONS_REG 0x1366
++#define ELISH_SMB5_USBIN_MODE_CHG_BIT	BIT(0)
++#define ELISH_SMB5_USBIN_ICL_CFG_REG	0x1370	/* 50 mA/step, 0..3000 mA */
+ #define ELISH_SMB5_FV_4450MV_REG	0x55
+ #define ELISH_SMB5_FV_4100MV_REG	0x32
++#define ELISH_SMB5_FCC_3000MA_REG	0x3c	/* 原厂 thermal-mitigation-pd-base = 3000mA */
+ #define ELISH_SMB5_FCC_1500MA_REG	0x1e
+ #define ELISH_SMB5_FCC_800MA_REG	0x10
++#define ELISH_SMB5_FCC_500MA_REG	0x0a	/* 双泵直充时降主充电流避免争流发热 */
++#define ELISH_SMB5_ICL_MAX_MA		2800	/* 原厂 thermal-mitigation-icl = 2800mA */
++#define ELISH_SMB5_ICL_MIN_MA		500
++#define ELISH_SMB5_ICL_PPS_REG		0x02	/* 100 mA, 与原厂 MAIN_ICL_MIN 一致 */
+ #define ELISH_SMB5_RCHG_4400MV_MSB	0x58	/* 4400 * 1e6 / 194637 = 22606 = 0x584e */
+ #define ELISH_SMB5_RCHG_4400MV_LSB	0x4e
+ #define ELISH_JEITA_TOO_COLD_DECIC	(-100)
+@@ -206,43 +252,173 @@
+ 	return i2c_smbus_write_byte_data(client, reg, val);
+ }
+ 
++static int ln8000_read_adc_pair(struct elish_cp_mon *cp, u8 reg, u8 out[2])
++{
++	int ret;
++
++	/* 暂停 ADC 刷新再连读高低字节，避免跨周期读到撕裂值（对齐 ln8000_charger.c） */
++	ret = bq2597x_update_bits(cp->client, LN8000_REG_TIMER_CTRL, BIT(1), BIT(1));
++	if (ret < 0)
++		return ret;
++	ret = i2c_smbus_read_i2c_block_data(cp->client, reg, 2, out);
++	(void)bq2597x_update_bits(cp->client, LN8000_REG_TIMER_CTRL, BIT(1), 0);
++	return ret == 2 ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static int ln8000_read_vin_uv(struct elish_cp_mon *cp, int *uv)
++{
++	u8 sts[2];
++	int ret = ln8000_read_adc_pair(cp, LN8000_REG_ADC03_STS, sts);
++
++	if (ret)
++		return ret;
++	*uv = (((sts[1] & 0x3f) << 4) | ((sts[0] & 0xf0) >> 4)) * 16000;
++	return 0;
++}
++
++static int ln8000_read_iin_ua(struct elish_cp_mon *cp, int *ua)
++{
++	u8 sts[2];
++	int ret = ln8000_read_adc_pair(cp, LN8000_REG_ADC01_STS, sts);
++
++	if (ret)
++		return ret;
++	*ua = (((sts[1] & 0x03) << 8) | sts[0]) * 4890;
++	return 0;
++}
++
++static int ln8000_read_tdie_decic(struct elish_cp_mon *cp, int *decic)
++{
++	u8 sts[2];
++	int raw, ret = ln8000_read_adc_pair(cp, LN8000_REG_ADC07_STS, sts);
++
++	if (ret)
++		return ret;
++	raw = ((sts[1] & 0x0f) << 6) | ((sts[0] & 0xfc) >> 2);
++	*decic = clamp((935 - raw) * 4350 / 1000, -250, 1600);
++	return 0;
++}
++
++static int ln8000_hw_init_safe(struct elish_cp_mon *cp)
++{
++	int ret;
++
++	/* V_FLOAT = 4.46V -> 硬件 VBAT OVP = 4.55V；VAC OVP = 12V；IIN OCP = 3.8A/3.5A */
++	ret = i2c_smbus_write_byte_data(cp->client, LN8000_REG_V_FLOAT_CTRL,
++					LN8000_VFLOAT_4460MV_REG);
++	if (ret < 0)
++		return ret;
++	ret = bq2597x_update_bits(cp->client, LN8000_REG_GLITCH_CTRL, 0x0c, 0x08);
++	if (ret < 0)
++		return ret;
++	ret = bq2597x_update_bits(cp->client, LN8000_REG_IIN_CTRL, 0x7f,
++				  cp->cfg->bus_ocp_reg);
++	if (ret < 0)
++		return ret;
++	/* 使能 VBAT_OVP / VAC_OVP / IIN_OCP 与结温保护，关闭板载未接的 TSBUS/TSBAT NTC */
++	ret = bq2597x_update_bits(cp->client, LN8000_REG_FAULT_CTRL,
++				  BIT(6) | BIT(5) | BIT(4), 0);
++	if (ret < 0)
++		return ret;
++	ret = bq2597x_update_bits(cp->client, LN8000_REG_REGULATION_CTRL,
++				  BIT(2) | BIT(1), BIT(2) | BIT(1));
++	if (ret < 0)
++		return ret;
++	ret = bq2597x_update_bits(cp->client, LN8000_REG_RECOVERY_CTRL,
++				  0xf3, 0x00);
++	if (ret < 0)
++		return ret;
++	/* 初始进入 STANDBY + 2:1 模式 + 490kHz 开关频率（对齐 ln8000_charger.c） */
++	ret = bq2597x_update_bits(cp->client, LN8000_REG_SYS_CTRL,
++				  0xf0 | LN8000_SYS_CTRL_STANDBY_BIT |
++				  LN8000_SYS_CTRL_EN_1TO1_BIT,
++				  (0x9 << 4) | LN8000_SYS_CTRL_STANDBY_BIT);
++	if (ret < 0)
++		return ret;
++	/* 禁用内部 WDT（沿用原厂 ln8000_init_device，由 1.5s 闭环与硬件 OVP/OCP/OTP 守护） */
++	ret = bq2597x_update_bits(cp->client, LN8000_REG_TIMER_CTRL, BIT(7), 0);
++	if (ret < 0)
++		return ret;
++	/* 开启全通道 ADC 自动采样 */
++	ret = bq2597x_update_bits(cp->client, LN8000_REG_ADC_CTRL, 0xf8, 0x18);
++	if (ret < 0)
++		return ret;
++	ret = i2c_smbus_write_byte_data(cp->client, LN8000_REG_ADC_CFG, 0x3e);
++	if (ret < 0)
++		return ret;
++	ret = bq2597x_update_bits(cp->client, LN8000_REG_CHARGE_CTRL, BIT(7), BIT(7));
++	if (ret < 0)
++		return ret;
++	ret = i2c_smbus_write_byte_data(cp->client, LN8000_REG_THRESHOLD_CTRL, 0x0e);
++	if (ret < 0)
++		return ret;
++	msleep(30);
++	return 0;
++}
++
+ static int bq2597x_hw_init_safe(struct elish_cp_mon *cp)
+ {
+ 	int ret;
+ 
+-	/* BAT_OVP = 4550mV ((4550-3500)/10 = 0x69), 使能保护(bit7=0) */
+-	ret = i2c_smbus_write_byte_data(cp->client, BQ2597X_REG_BAT_OVP, 0x69);
+-	if (ret < 0)
+-		return ret;
+-	/* BUS_OVP = 12000mV ((12000-6000)/50 = 0x78), 使能保护(bit7=0) */
+-	ret = i2c_smbus_write_byte_data(cp->client, BQ2597X_REG_BUS_OVP, 0x78);
+-	if (ret < 0)
+-		return ret;
+-	/* BUS_OCP = 3800mA(master) / 3500mA(slave), 使能保护(bit7=0) */
+-	ret = i2c_smbus_write_byte_data(cp->client, BQ2597X_REG_BUS_OCP, cp->cfg->bus_ocp_reg);
++	if (cp->cfg->is_ln8000)
++		return ln8000_hw_init_safe(cp);
++
++	/* BAT_OVP = 4550mV (3475 + 0x2b*25), 使能保护(bit7=0) */
++	ret = i2c_smbus_write_byte_data(cp->client, BQ2597X_REG_BAT_OVP,
++					BQ2597X_BAT_OVP_4550MV);
++	if (ret < 0)
++		return ret;
++	/* 对齐原厂 elish DTBO：关闭板载未接的 BAT_OCP / BAT_UCP 通道 */
++	ret = bq2597x_update_bits(cp->client, BQ2597X_REG_BAT_OCP, BIT(7), BIT(7));
++	if (ret < 0)
++		return ret;
++	ret = bq2597x_update_bits(cp->client, BQ2597X_REG_BAT_UCP, BIT(7), BIT(7));
++	if (ret < 0)
++		return ret;
++	/* BUS_OVP = 12000mV (5950 + 0x79*50), 使能保护(bit7=0) */
++	ret = i2c_smbus_write_byte_data(cp->client, BQ2597X_REG_BUS_OVP,
++					BQ2597X_BUS_OVP_12000MV);
++	if (ret < 0)
++		return ret;
++	/* BUS_OCP = 3750mA(master)/3500mA(slave), 仅更新 bit7 与 bit3:0，保护 UCP 标志位 */
++	ret = bq2597x_update_bits(cp->client, BQ2597X_REG_BUS_OCP,
++				  BQ2597X_BUS_OCP_MASK, cp->cfg->bus_ocp_reg);
+ 	if (ret < 0)
+ 		return ret;
+ 	/* 使能 5s 硬件看门狗 (WD_DIS=0, WD=10b) */
+ 	ret = bq2597x_update_bits(cp->client, BQ2597X_REG_REG_CTRL, 0x07, 0x02);
+ 	if (ret < 0)
+ 		return ret;
+-	/* 确保初始关闭直充 CHG_EN=0 */
+-	ret = bq2597x_update_bits(cp->client, BQ2597X_REG_CHG_CTRL, BQ2597X_CHG_EN_MASK, 0);
+-	if (ret < 0)
+-		return ret;
+-	/* 使能 VBUS 和结温测量，不更改硬件温度保护或其阈值。 */
++	/* 初始关闭直充 CHG_EN=0，并按原厂 DTBO 关闭未接引脚的 TSBUS/TSBAT/TDIE 硬故障位（结温由软件+ADC 守卫） */
++	ret = bq2597x_update_bits(cp->client, BQ2597X_REG_CHG_CTRL,
++				  BQ2597X_CHG_EN_MASK | BQ2597X_THERM_FLT_DIS_MASK,
++				  BQ2597X_THERM_FLT_DIS_MASK);
++	if (ret < 0)
++		return ret;
++	/* 使能 VBUS 和结温测量 */
+ 	ret = bq2597x_update_bits(cp->client, BQ2597X_REG_ADC_DISABLE, BIT(7) | BIT(0), 0);
+ 	if (ret < 0)
+ 		return ret;
+ 	/* 连续采样，IBUS_ADC_DIS 必须为零。 */
+-	return bq2597x_update_bits(cp->client, BQ2597X_REG_ADC_CTRL,
+-				   BQ2597X_ADC_EN_MASK | BIT(6) | BIT(0), BQ2597X_ADC_EN_MASK);
++	ret = bq2597x_update_bits(cp->client, BQ2597X_REG_ADC_CTRL,
++				  BQ2597X_ADC_EN_MASK | BIT(6) | BIT(0), BQ2597X_ADC_EN_MASK);
++	if (ret < 0)
++		return ret;
++	/* 清除上电遗留锁存故障标志并等待首个 ADC 周期就绪 */
++	(void)i2c_smbus_read_byte_data(cp->client, BQ2597X_REG_FLT_FLAG);
++	msleep(30);
++	return 0;
+ }
+ 
+ static int bq2597x_set_chg_en(struct elish_cp_mon *cp, bool en)
+ {
+-	if (!cp || cp->cfg->is_ln8000)
++	if (!cp)
+ 		return 0;
++	if (cp->cfg->is_ln8000)
++		return bq2597x_update_bits(cp->client, LN8000_REG_SYS_CTRL,
++					   LN8000_SYS_CTRL_STANDBY_BIT |
++					   LN8000_SYS_CTRL_EN_1TO1_BIT,
++					   en ? 0 : LN8000_SYS_CTRL_STANDBY_BIT);
+ 	return bq2597x_update_bits(cp->client, BQ2597X_REG_CHG_CTRL,
+ 				   BQ2597X_CHG_EN_MASK,
+ 				   en ? BQ2597X_CHG_EN_MASK : 0);
+@@ -250,13 +426,44 @@
+ 
+ static int bq2597x_kick_wd(struct elish_cp_mon *cp)
+ {
++	if (!cp || cp->cfg->is_ln8000)
++		return 0;
+ 	/* 重写 WD=5s 刷新硬件看门狗计时器 */
+ 	return bq2597x_update_bits(cp->client, BQ2597X_REG_REG_CTRL, 0x07, 0x02);
+ }
+ 
++static int elish_cp_read_ibus_ua(struct elish_cp_mon *cp, int *ua)
++{
++	s16 raw;
++	int ret;
++
++	if (cp->cfg->is_ln8000)
++		return ln8000_read_iin_ua(cp, ua);
++	ret = elish_cp_read_be16(cp->client, BQ2597X_REG_IBUS_ADC1, &raw);
++	if (ret)
++		return ret;
++	*ua = elish_ibus_ua(cp, raw);
++	return 0;
++}
++
+ static bool bq2597x_safe_for_pps(struct elish_cp_mon *cp)
+ {
+ 	s16 die;
++
++	if (cp->cfg->is_ln8000) {
++		int safety, f1, f2, tdie = 0;
++
++		safety = i2c_smbus_read_byte_data(cp->client, LN8000_REG_SAFETY_STS);
++		f1 = i2c_smbus_read_byte_data(cp->client, LN8000_REG_FAULT1_STS);
++		f2 = i2c_smbus_read_byte_data(cp->client, LN8000_REG_FAULT2_STS);
++		if (safety < 0 || f1 < 0 || f2 < 0 ||
++		    (safety & LN8000_MASK_TEMP_MAX_STS) ||
++		    (f1 & LN8000_FAULT1_FATAL_MASK) ||
++		    (f2 & LN8000_MASK_IIN_OC_DETECTED) ||
++		    ln8000_read_tdie_decic(cp, &tdie))
++			return false;
++		return tdie > 0 && tdie < ELISH_CP_TDIE_MAX_DECIC;
++	}
+ 
+ 	/* 先看实时状态，再读锁存标志。bit7 是电池过压，读失败也不能继续。 */
+ 	if (i2c_smbus_read_byte_data(cp->client, BQ2597X_REG_FLT_STAT) != 0 ||
+@@ -345,7 +552,8 @@
+ 				  bool usb_online, int vbat_max_mv,
+ 				  int tbat_min, int tbat_max)
+ {
+-	unsigned int fv_reg, fcc_reg, st = 0;
++	unsigned int fv_reg, fcc_reg, icl_reg, st = 0;
++	union power_supply_propval cmax = {};
+ 	bool chg_en, changed = false;
+ 
+ 	if (!cp->smb5_regmap && tcpm && tcpm->dev.parent && tcpm->dev.parent->parent)
+@@ -361,7 +569,7 @@
+ 		cp->smb5_warm_paused = false;
+ 	} else if (tbat_max > ELISH_JEITA_WARM_DECIC) {
+ 		fv_reg = ELISH_SMB5_FV_4100MV_REG;
+-		fcc_reg = ELISH_SMB5_FCC_1500MA_REG;
++		fcc_reg = cp->pps_active ? ELISH_SMB5_FCC_500MA_REG : ELISH_SMB5_FCC_1500MA_REG;
+ 		if (vbat_max_mv > ELISH_JEITA_WARM_STOP_MV)
+ 			cp->smb5_warm_paused = true;
+ 		else if (vbat_max_mv <= ELISH_JEITA_WARM_RESUME_MV)
+@@ -369,17 +577,35 @@
+ 		chg_en = !cp->smb5_warm_paused;
+ 	} else if (tbat_min <= ELISH_JEITA_COLD_DECIC) {
+ 		fv_reg = ELISH_SMB5_FV_4450MV_REG;
+-		fcc_reg = ELISH_SMB5_FCC_800MA_REG;
++		fcc_reg = cp->pps_active ? ELISH_SMB5_FCC_500MA_REG : ELISH_SMB5_FCC_800MA_REG;
+ 		chg_en = true;
+ 		cp->smb5_warm_paused = false;
+ 	} else {
+ 		fv_reg = ELISH_SMB5_FV_4450MV_REG;
+-		fcc_reg = ELISH_SMB5_FCC_1500MA_REG;
++		fcc_reg = cp->pps_active ? ELISH_SMB5_FCC_500MA_REG : ELISH_SMB5_FCC_3000MA_REG;
+ 		chg_en = true;
+ 		cp->smb5_warm_paused = false;
+ 	}
+ 
+-	/* 保留 PM8150B 硬件 JEITA (0x1090) 兜底，仅同步原厂浮充/复充/限流/启停寄存器。 */
++	/*
++	 * 同步 PM8150B USBIN 输入限流 (0x1370)：
++	 * - 双电荷泵 PPS 活跃期间按原厂 pd_policy_manager 设为 100mA，由高效率 2:1 直充承担主力；
++	 * - 普通 PD / Type-C 供电按 tcpm 协商的 CURRENT_MAX 限幅至 [500, 2800] mA，
++	 *   解除上电默认 1500mA 锁死导致的 ~10W 慢充，同时保护电脑 500mA USB 口不过载。
++	 */
++	if (cp->pps_active) {
++		icl_reg = ELISH_SMB5_ICL_PPS_REG;
++	} else if (usb_online &&
++		   power_supply_get_property(tcpm, POWER_SUPPLY_PROP_CURRENT_MAX, &cmax) == 0 &&
++		   cmax.intval > 0) {
++		int icl_ma = clamp(cmax.intval / 1000, ELISH_SMB5_ICL_MIN_MA,
++				   ELISH_SMB5_ICL_MAX_MA);
++		icl_reg = icl_ma / 50;
++	} else {
++		icl_reg = ELISH_SMB5_ICL_MIN_MA / 50;
++	}
++
++	/* 保留 PM8150B 硬件 JEITA (0x1090) 兜底，同步原厂浮充/复充/FCC/USBIN ICL/启停寄存器。 */
+ 	(void)elish_smb5_update_reg(cp->smb5_regmap, ELISH_SMB5_CHGR_RCHG_MSB_REG,
+ 				    0xff, ELISH_SMB5_RCHG_4400MV_MSB, &changed);
+ 	(void)elish_smb5_update_reg(cp->smb5_regmap, ELISH_SMB5_CHGR_RCHG_LSB_REG,
+@@ -388,13 +614,27 @@
+ 				    0x7f, fv_reg, &changed);
+ 	(void)elish_smb5_update_reg(cp->smb5_regmap, ELISH_SMB5_CHGR_FCC_CFG_REG,
+ 				    0x7f, fcc_reg, &changed);
++	(void)elish_smb5_update_reg(cp->smb5_regmap, ELISH_SMB5_USBIN_ICL_CFG_REG,
++				    0x7f, icl_reg, &changed);
++	if (usb_online) {
++		/* 对齐 smb5-lib.c SW_OVERRIDE_HC_MODE，确保 0x1370 高流设定在 APSD 后立即生效 */
++		(void)elish_smb5_update_reg(cp->smb5_regmap, ELISH_SMB5_USBIN_ICL_OPTIONS_REG,
++					    ELISH_SMB5_USBIN_MODE_CHG_BIT,
++					    ELISH_SMB5_USBIN_MODE_CHG_BIT, &changed);
++		(void)elish_smb5_update_reg(cp->smb5_regmap, ELISH_SMB5_USBIN_LOAD_CFG_REG,
++					    ELISH_SMB5_ICL_AFTER_APSD_BIT,
++					    ELISH_SMB5_ICL_AFTER_APSD_BIT, &changed);
++		(void)elish_smb5_update_reg(cp->smb5_regmap, ELISH_SMB5_CMD_ICL_OVERRIDE_REG,
++					    ELISH_SMB5_ICL_OVERRIDE_BIT, 0, &changed);
++	}
+ 	(void)elish_smb5_update_reg(cp->smb5_regmap, ELISH_SMB5_CHGR_EN_CMD_REG,
+ 				    ELISH_SMB5_CHGR_EN_BIT,
+ 				    chg_en ? ELISH_SMB5_CHGR_EN_BIT : 0, &changed);
+ 	if (changed)
+ 		dev_info(&cp->client->dev,
+-			 "SMB5 JEITA sync: fv=0x%02x fcc=0x%02x en=%d vbat=%dmV t=[%d,%d]dC\n",
+-			 fv_reg, fcc_reg, chg_en, vbat_max_mv, tbat_min, tbat_max);
++			 "SMB5 JEITA sync: fv=0x%02x fcc=0x%02x icl=0x%02x en=%d pps=%d vbat=%dmV t=[%d,%d]dC\n",
++			 fv_reg, fcc_reg, icl_reg, chg_en, cp->pps_active,
++			 vbat_max_mv, tbat_min, tbat_max);
+ 
+ 	if (!usb_online || !chg_en || fv_reg != ELISH_SMB5_FV_4450MV_REG) {
+ 		cp->smb5_retrig_done = false;
+@@ -456,7 +696,7 @@
+ 	union power_supply_propval online = {}, vmax = {}, cmax = {}, setv = {};
+ 	int vbat_mv = 0, tbat = 250, target_mv, target_ma, max_ma;
+ 	int vbat_min_mv = 0, tbat_min = 250;
+-	s16 ibus_m, ibus_s;
++	int ibus_m_ua = 0, ibus_s_ua = 0;
+ 	int total_ibus;
+ 	unsigned long next_ms = ELISH_CP_IDLE_POLL_MS;
+ 
+@@ -567,6 +807,8 @@
+ 					elish_cp_stop_pps(cp, tcpm, "pump init failed");
+ 					goto out_put;
+ 				}
++				/* 开启双电荷泵前立刻将 SMB5 主充降至 100mA/500mA，避免主充与 2:1 泵争流 */
++				elish_smb5_sync_jeita(cp, tcpm, true, vbat_mv, tbat_min, tbat);
+ 				elish_emit_qc_uevent(cp);
+ 			} else if ((pps_ret == -EAGAIN ||
+ 				    (cp->mi_pd_auth && pps_ret == -EOPNOTSUPP)) &&
+@@ -664,13 +906,12 @@
+ 	cp->cp_active = true;
+ 
+ 	/* 监测实际输入电流，满充尾段电流过低自动退出直充转普通 PD 收尾 */
+-	if (elish_cp_read_be16(cp->client, BQ2597X_REG_IBUS_ADC1, &ibus_m) ||
+-	    elish_cp_read_be16(g_bq_slave->client, BQ2597X_REG_IBUS_ADC1, &ibus_s)) {
++	if (elish_cp_read_ibus_ua(cp, &ibus_m_ua) ||
++	    elish_cp_read_ibus_ua(g_bq_slave, &ibus_s_ua)) {
+ 		elish_cp_stop_pps(cp, tcpm, "pump current unavailable");
+ 		goto out_put;
+ 	}
+-	total_ibus = (max(elish_ibus_ua(cp, ibus_m), 0) +
+-		      max(elish_ibus_ua(g_bq_slave, ibus_s), 0)) / 1000;
++	total_ibus = (max(ibus_m_ua, 0) + max(ibus_s_ua, 0)) / 1000;
+ 
+ 	if (vbat_mv >= 4350 && total_ibus < 700) {
+ 		if (++cp->low_curr_cnt >= 6) {
+@@ -730,10 +971,8 @@
+ 		return 0;
+ 
+ 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+-		if (cp->cfg->is_ln8000) {
+-			val->intval = 0;
+-			return 0;
+-		}
++		if (cp->cfg->is_ln8000)
++			return ln8000_read_vin_uv(cp, &val->intval);
+ 		ret = elish_cp_read_be16(cp->client, BQ2597X_REG_VBUS_ADC1, &raw16);
+ 		if (ret < 0)
+ 			return ret;
+@@ -741,10 +980,8 @@
+ 		return 0;
+ 
+ 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+-		if (cp->cfg->is_ln8000) {
+-			val->intval = 0;
+-			return 0;
+-		}
++		if (cp->cfg->is_ln8000)
++			return ln8000_read_iin_ua(cp, &val->intval);
+ 		ret = elish_cp_read_be16(cp->client, BQ2597X_REG_IBUS_ADC1, &raw16);
+ 		if (ret < 0)
+ 			return ret;
+@@ -752,10 +989,8 @@
+ 		return 0;
+ 
+ 	case POWER_SUPPLY_PROP_TEMP:
+-		if (cp->cfg->is_ln8000) {
+-			val->intval = 250;
+-			return 0;
+-		}
++		if (cp->cfg->is_ln8000)
++			return ln8000_read_tdie_decic(cp, &val->intval);
+ 		ret = elish_cp_read_be16(cp->client, BQ2597X_REG_TDIE_ADC1, &raw16);
+ 		if (ret < 0)
+ 			return ret;
+@@ -1145,8 +1380,9 @@
+ 		mutex_unlock(&cp->lock);
+ 	}
+ 	elish_emit_qc_uevent(cp);
+-	if (info.online && info.power_w >= 18 && !cp->pps_probed && cp->wq)
+-		mod_delayed_work(cp->wq, &cp->pps_work, msecs_to_jiffies(100));
++	/* 插入或 PD 协商变化时及时调度 pps_work 同步 SMB5 USBIN ICL（含 5V 3A 充电头） */
++	if (cp->wq)
++		mod_delayed_work(cp->wq, &cp->pps_work, msecs_to_jiffies(150));
+ }
+ 
+ static int elish_cp_psy_cb(struct notifier_block *nb,
+@@ -1203,8 +1439,7 @@
+ 	else
+ 		cp->model_name = "BQ25970";
+ 
+-	if (!cfg->is_ln8000)
+-		bq2597x_hw_init_safe(cp);
++	bq2597x_hw_init_safe(cp);
+ 
+ 	cp->psy_desc.name = cfg->psy_name;
+ 	cp->psy_desc.type = POWER_SUPPLY_TYPE_UNKNOWN;
+@@ -1225,17 +1460,17 @@
+ 	cp->last_qc_type = -1;
+ 	cp->last_qc_online = -1;
+ 
+-	if (!cfg->is_ln8000 && cfg->is_master) {
++	if (cfg->is_master) {
+ 		mutex_lock(&g_cp_list_lock);
+ 		g_bq_master = cp;
+ 		mutex_unlock(&g_cp_list_lock);
+-	} else if (!cfg->is_ln8000) {
++	} else {
+ 		mutex_lock(&elish_slave_lock);
+ 		g_bq_slave = cp;
+ 		mutex_unlock(&elish_slave_lock);
+ 	}
+ 
+-	if (!cfg->is_ln8000 && cfg->is_master) {
++	if (cfg->is_master) {
+ 		if (!qcom_battery_registered) {
+ 			if (!class_register(&qcom_battery_class))
+ 				qcom_battery_registered = true;
+@@ -1275,7 +1510,7 @@
+ 	dev_info(&client->dev,
+ 		 "detected %s (%s) at 0x%02x (id=0x%02x, pps_67w=%d)\n",
+ 		 cp->model_name, cfg->psy_name, client->addr, cp->chip_id,
+-		 (!cfg->is_ln8000 && cfg->is_master && fast_charge_enable));
++		 (cfg->is_master && fast_charge_enable));
+ 	return 0;
+ }
+ 
+@@ -1285,7 +1520,7 @@
+ 
+ 	if (!cp)
+ 		return;
+-	if (!cp->cfg->is_ln8000 && cp->cfg->is_master) {
++	if (cp->cfg->is_master) {
+ 		struct power_supply *tcpm = find_tcpm_psy();
+ 
+ 		if (cp->psy_nb_registered) {
+@@ -1325,7 +1560,7 @@
+ 	struct elish_cp_mon *cp = dev_get_drvdata(dev);
+ 	struct power_supply *tcpm;
+ 
+-	if (!cp || cp->cfg->is_ln8000 || !cp->cfg->is_master)
++	if (!cp || !cp->cfg->is_master)
+ 		return 0;
+ 
+ 	cancel_delayed_work_sync(&cp->pps_work);
+@@ -1347,7 +1582,7 @@
+ {
+ 	struct elish_cp_mon *cp = dev_get_drvdata(dev);
+ 
+-	if (!cp || cp->cfg->is_ln8000 || !cp->cfg->is_master)
++	if (!cp || !cp->cfg->is_master)
+ 		return 0;
+ 
+ 	if (cp->wq)
+@@ -1363,7 +1598,7 @@
+ 	.manufacturer = "TI/Southchip",
+ 	.is_ln8000 = false,
+ 	.is_master = true,
+-	.bus_ocp_reg = 0x38, /* 3800 mA */
++	.bus_ocp_reg = BQ2597X_BUS_OCP_3750MA,
+ };
+ 
+ static const struct elish_cp_chip_cfg bq2597x_slave_cfg = {
+@@ -1372,7 +1607,7 @@
+ 	.manufacturer = "TI/Southchip",
+ 	.is_ln8000 = false,
+ 	.is_master = false,
+-	.bus_ocp_reg = 0x32, /* 3500 mA */
++	.bus_ocp_reg = BQ2597X_BUS_OCP_3500MA,
+ };
+ 
+ static const struct elish_cp_chip_cfg ln8000_master_cfg = {
+@@ -1381,6 +1616,7 @@
+ 	.manufacturer = "LionSemi",
+ 	.is_ln8000 = true,
+ 	.is_master = true,
++	.bus_ocp_reg = LN8000_IIN_MASTER_REG,
+ };
+ 
+ static const struct elish_cp_chip_cfg ln8000_slave_cfg = {
+@@ -1389,6 +1625,7 @@
+ 	.manufacturer = "LionSemi",
+ 	.is_ln8000 = true,
+ 	.is_master = false,
++	.bus_ocp_reg = LN8000_IIN_SLAVE_REG,
+ };
+ 
+ static const struct of_device_id elish_cp_of_match[] = {

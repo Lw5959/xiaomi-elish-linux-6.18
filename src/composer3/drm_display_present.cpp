@@ -65,38 +65,47 @@ bool DrmDisplay::create_fb_unlocked(const acomm::NativeHandle& nh, bool force_op
         return false;
     }
 
+    const uint64_t mod = e6_u64_from_pair(nh.ints[EH_MOD_LO - 1], nh.ints[EH_MOD_HI - 1]);
     uint32_t handles[4] = { gem, 0, 0, 0 };
     uint32_t pitches[4] = { stride_b, 0, 0, 0 };
     uint32_t offsets[4] = { 0, 0, 0, 0 };
+    uint64_t modifiers[4] = { mod, 0, 0, 0 };
     if (is_nv) {
         handles[1] = gem;
         pitches[1] = uv_stride;
         offsets[1] = uv_off;
+        modifiers[1] = mod;
     } else if (is_yv12) {
         // DRM YVU420 平面顺序为 Y、V、U；handle 中 EH_UV_OFFSET 存第二平面(V)，EH_V_OFFSET 存第三平面(U)。
         handles[1] = gem;
         pitches[1] = uv_stride;
         offsets[1] = uv_off;
+        modifiers[1] = mod;
         handles[2] = gem;
         pitches[2] = uv_stride;
         offsets[2] = v_off;
+        modifiers[2] = mod;
     }
     uint32_t fb_id = 0;
-    int ret = drmModeAddFB2(fd, w, h, fourcc, handles, pitches, offsets, &fb_id, 0);
+    int ret = (mod != 0)
+        ? drmModeAddFB2WithModifiers(fd, w, h, fourcc, handles, pitches, offsets, modifiers, &fb_id, DRM_MODE_FB_MODIFIERS)
+        : drmModeAddFB2(fd, w, h, fourcc, handles, pitches, offsets, &fb_id, 0);
     if (ret != 0 && fourcc == E6_DRM_FORMAT_XBGR8888) {
         fourcc = E6_DRM_FORMAT_ABGR8888;
-        ret = drmModeAddFB2(fd, w, h, fourcc, handles, pitches, offsets, &fb_id, 0);
+        ret = (mod != 0)
+            ? drmModeAddFB2WithModifiers(fd, w, h, fourcc, handles, pitches, offsets, modifiers, &fb_id, DRM_MODE_FB_MODIFIERS)
+            : drmModeAddFB2(fd, w, h, fourcc, handles, pitches, offsets, &fb_id, 0);
     }
     if (ret != 0) {
-        ALOGE("drmModeAddFB2(%ux%u pitch=%u fourcc=0x%x) failed: %s",
-              w, h, stride_b, fourcc, strerror(errno));
+        ALOGE("drmModeAddFB2(%ux%u pitch=%u fourcc=0x%x mod=0x%llx) failed: %s",
+              w, h, stride_b, fourcc, (unsigned long long)mod, strerror(errno));
         struct drm_gem_close creq { gem, 0 };
         drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &creq);
         close(dup_fd);
         return false;
     }
 
-    *out_fb = DrmFb { fb_id, gem, w, h, stride_b, fourcc, dup_fd };
+    *out_fb = DrmFb { fb_id, gem, w, h, stride_b, fourcc, dup_fd, mod };
     return true;
 }
 
@@ -338,6 +347,13 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
         char boot_done[PROP_VALUE_MAX] = {};
         __system_property_get("sys.boot_completed", boot_done);
         if (boot_done[0] == '1' || boot_black_skipped_ >= 600) {
+            boot_splash_active_ = false;
+        } else if (fb.modifier != 0) {
+            // UBWC 压缩缓冲无法按线性 RGB 采样判黑，跳过首 2 帧后即放行启动动画
+            if (boot_black_skipped_ < 2) {
+                boot_black_skipped_++;
+                return -1;
+            }
             boot_splash_active_ = false;
         } else {
             if (acquire_fence >= 0) {

@@ -78,14 +78,13 @@ struct vendor_app {
 	enum elish_app index;
 	const char *name;
 	u32 arch;
-	u32 mdt_len;
 	u32 id;
 	unsigned int clients;
 };
 
-static struct vendor_app fpc = { ELISH_FPC, "fpcenu", ELFCLASS64, 7464 };
-static struct vendor_app goodix = { ELISH_GOODIX, "gfenu", ELFCLASS32, 7260 };
-static struct vendor_app card = { ELISH_CARD, "cardapp", ELFCLASS32, 7260 };
+static struct vendor_app fpc = { ELISH_FPC, "fpcenu", ELFCLASS64 };
+static struct vendor_app goodix = { ELISH_GOODIX, "gfenu", ELFCLASS32 };
+static struct vendor_app card = { ELISH_CARD, "cardapp", ELFCLASS32 };
 /* piano 的 libmiface 传给原机 IGPAppConnector 的完整人脸应用名。 */
 static const char face_uuid[] = "a3ba6512-6e0e-4065-93165e4a7d04ca08";
 
@@ -213,7 +212,8 @@ static int load_app(struct elish_client *client, void __user *user)
 	if (client->sid == fingerprint_sid && !app)
 		app = fingerprint_target(req.app_name);
 	if (!app || strncmp(req.app_name, app->name, sizeof(req.app_name)) ||
-	    req.app_arch != app->arch || req.mdt_len != app->mdt_len)
+	    req.app_arch != app->arch || req.mdt_len < 512 ||
+	    req.mdt_len >= req.img_len || req.img_len > (8U << 20))
 		return -EOPNOTSUPP;
 	if (client->holds_app || client->resident_id || app->id)
 		return -EBUSY;
@@ -230,7 +230,8 @@ static int load_app(struct elish_client *client, void __user *user)
 	ret = dma_buf_vmap_unlocked(buf, &map);
 	if (!ret) {
 		ret = map.is_iomem ? -EOPNOTSUPP :
-		      qcom_scm_elish_start(app->index, map.vaddr, req.img_len, &app->id);
+		      qcom_scm_elish_start(app->index, map.vaddr, req.img_len,
+					   req.mdt_len, &app->id);
 		if (ret)
 			pr_err("elish_qseecom: %s start failed: %d\n", app->name, ret);
 		dma_buf_vunmap_unlocked(buf, &map);

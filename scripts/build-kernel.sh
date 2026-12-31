@@ -132,6 +132,8 @@ if [ \"\${ELISH_KSU}\" = \"1\" ]; then
   rm -rf KernelSU drivers/kernelsu
   mkdir -p KernelSU
   tar -xzf \"/host-build/ksu/KernelSU-\${KSU_TAG}.tar.gz\" --strip-components=1 -C KernelSU \"KernelSU-\${KSU_TAG#v}/kernel\" \"KernelSU-\${KSU_TAG#v}/uapi\"
+  # 上游 KernelSU v3.3.2 未给所有内部导出函数写前置声明，抑制该子目录的 -Wmissing-declarations 保持 0 警告构建。
+  sed -i '1i ccflags-y += -Wno-missing-declarations' KernelSU/kernel/Kbuild
   ln -s ../KernelSU/kernel drivers/kernelsu
   grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/^endmenu/i source \"drivers/kernelsu/Kconfig\"' drivers/Kconfig
   grep -q 'kernelsu/' drivers/Makefile || echo 'obj-\$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile

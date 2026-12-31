@@ -197,6 +197,11 @@ struct ElishCameraDevice {
     double af_ref_luma = 0.0;
     uint32_t af_last_scan_frame = 0;
 
+    /* GPU ISP 阶段 2 并行计算出的中心区域清晰度与均值亮度，免 CPU 整帧回读 */
+    bool gpu_af_valid = false;
+    double gpu_af_sharpness = 0.0;
+    double gpu_af_luma = 0.0;
+
     std::mutex req_mtx;
     std::condition_variable req_cv;
     std::deque<PendingRequest> req_queue;
@@ -227,6 +232,13 @@ bool probe_camss_routes(MediaGraphRoute routes[2]);
 void stop_v4l2_pipeline(ElishCameraDevice *dev);
 void set_vcm_focus_dac(ElishCameraDevice *dev, int32_t dac);
 bool start_v4l2_pipeline(ElishCameraDevice *dev);
+
+/* gpu_isp.cpp — Adreno 650 Vulkan Compute GPU ISP 引擎 */
+bool gpu_isp_process_frame(ElishCameraDevice *dev,
+                           const uint8_t *raw, uint32_t raw_stride,
+                           uint32_t rw, uint32_t rh, bool is_bggr,
+                           std::vector<camera3_stream_buffer_t> &out_bufs,
+                           int jpeg_quality, int jpeg_orientation);
 
 /* soft_isp.cpp & isp_enhance.cpp */
 const uint8_t *get_isp_gamma_lut();

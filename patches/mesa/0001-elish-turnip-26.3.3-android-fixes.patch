@@ -1,0 +1,300 @@
+From: elish-6.18 <elish@local>
+Subject: [PATCH] freedreno/turnip & u_gralloc: Android 17 elish618 fixes for Mesa 26.3.3
+
+1. u_gralloc: decode elish618_allocator native_handle_t directly in
+   u_gralloc_fallback without probing stock gralloc.kona.so or linking
+   libhardware.so, supporting RGB and multi-plane YUV (NV12/NV21/YV12).
+2. tu_device: honor 00-turnip-defaults.conf emulate_second_queue for
+   "android framework" (Android 14+/17 HWUI) with xmlconfig disabled.
+3. tu_knl_drm_msm: disable experimental VM_BIND and userspace SET_IOVA
+   on Linux 6.18 drm/msm so PRIME dma-buf imports use the mature
+   kernel-managed GET_IOVA + legacy msm_gem_submit path without
+   dma_resv AB-BA deadlocks or msm_gem_set_iova VMA mismatches.
+---
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 0f00916..f15fe5d 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1899,7 +1899,12 @@ tu_physical_device_init(struct tu_physical_device *device,
+    }
+ 
+    device->emulate_second_queue = -1;
+-   if (instance->drirc.misc.emulate_second_queue) {
++   if (instance->drirc.misc.emulate_second_queue
++#if DETECT_OS_ANDROID
++       || (instance->vk.app_info.engine_name &&
++           strcmp(instance->vk.app_info.engine_name, "android framework") == 0)
++#endif
++   ) {
+       for (unsigned i = 0; i < device->num_queue_families; i++) {
+          if (device->queue_families[i].properties->queueFlags &
+              VK_QUEUE_GRAPHICS_BIT) {
+diff --git a/src/util/u_gralloc/u_gralloc.c b/src/util/u_gralloc/u_gralloc.c
+index 960986f..15bd091 100644
+--- a/src/util/u_gralloc/u_gralloc.c
++++ b/src/util/u_gralloc/u_gralloc.c
+@@ -23,13 +23,9 @@ static const struct u_grallocs {
+    enum u_gralloc_type type;
+    struct u_gralloc *(*create)();
+ } u_grallocs[] = {
+-   /* Prefer the CrOS API as it is significantly faster than IMapper4 */
+-   {.type = U_GRALLOC_TYPE_CROS, .create = u_gralloc_cros_api_create},
+-#ifdef USE_IMAPPER4_METADATA_API
+-   {.type = U_GRALLOC_TYPE_GRALLOC4, .create = u_gralloc_imapper_api_create},
+-#endif /* USE_IMAPPER4_METADATA_API */
+-   {.type = U_GRALLOC_TYPE_LIBDRM, .create = u_gralloc_libdrm_create},
+-   {.type = U_GRALLOC_TYPE_QCOM, .create = u_gralloc_qcom_create},
++   /* elish618 uses a self-describing native_handle_t; avoid probing stock
++    * gralloc.kona.so and avoid any runtime dependency on libhardware.so.
++    */
+    {.type = U_GRALLOC_TYPE_FALLBACK, .create = u_gralloc_fallback_create},
+ };
+ 
+diff --git a/src/util/u_gralloc/u_gralloc_fallback.c b/src/util/u_gralloc/u_gralloc_fallback.c
+index 44fb32d..3471575 100644
+--- a/src/util/u_gralloc/u_gralloc_fallback.c
++++ b/src/util/u_gralloc/u_gralloc_fallback.c
+@@ -18,9 +18,29 @@
+ #include <errno.h>
+ #include <string.h>
+ 
++/* elish618_allocator native_handle_t layout (src/graphics/elish618_gralloc.h) */
++#define ELISH618_HANDLE_MAGIC   0x676d736dU /* 'gmsm' */
++#define ELISH618_HANDLE_VERSION 1
++#define ELISH618_NUM_FDS        1
++#define ELISH618_NUM_INTS       24
++enum {
++   EH_FD           = 0,
++   EH_MAGIC        = 1,
++   EH_VER          = 2,
++   EH_LAYERS       = 5,
++   EH_STRIDE_BYTES = 7,
++   EH_FOURCC       = 9,
++   EH_MOD_LO       = 10,
++   EH_MOD_HI       = 11,
++   EH_SIZE_LO      = 14,
++   EH_SIZE_HI      = 15,
++   EH_UV_OFFSET    = 21,
++   EH_UV_STRIDE    = 22,
++   EH_V_OFFSET     = 23,
++};
++
+ struct fallback_gralloc {
+    struct u_gralloc base;
+-   gralloc_module_t *gralloc_module;
+ };
+ 
+ /* returns # of fds, and by reference the actual fds */
+@@ -42,61 +62,66 @@ get_native_buffer_fds(const native_handle_t *handle, int fds[3])
+ }
+ 
+ static int
+-fallback_gralloc_get_yuv_info(struct u_gralloc *gralloc,
+-                              struct u_gralloc_buffer_handle *hnd,
+-                              struct u_gralloc_buffer_basic_info *out)
++elish618_get_buffer_info(const native_handle_t *handle,
++                         struct u_gralloc_buffer_basic_info *out)
+ {
+-   struct fallback_gralloc *gr = (struct fallback_gralloc *)gralloc;
+-   gralloc_module_t *gr_mod = gr->gralloc_module;
+-   struct android_ycbcr ycbcr;
+-   int num_fds = 0;
+-   int fds[3];
+-   int ret;
+-
+-   num_fds = get_native_buffer_fds(hnd->handle, fds);
+-   if (num_fds == 0)
+-      return -EINVAL;
+-
+-   if (!gr_mod || !gr_mod->lock_ycbcr) {
+-      return -EINVAL;
+-   }
+-
+-   memset(&ycbcr, 0, sizeof(ycbcr));
+-   ret = gr_mod->lock_ycbcr(gr_mod, hnd->handle, 0, 0, 0, 0, 0, &ycbcr);
+-   if (ret) {
+-      /* HACK: See native_window_buffer_get_buffer_info() and
+-       * https://issuetracker.google.com/32077885.*/
+-      if (hnd->hal_format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED)
+-         return -EAGAIN;
+-
+-      mesa_logw("gralloc->lock_ycbcr failed: %d", ret);
+-      return -EINVAL;
+-   }
+-   gr_mod->unlock(gr_mod, hnd->handle);
+-
+-   ret = bufferinfo_from_ycbcr(&ycbcr, hnd, out);
+-   if (ret)
+-      return ret;
+-
+-   /*
+-    * Since this is EGL_NATIVE_BUFFER_ANDROID don't assume that
+-    * the single-fd case cannot happen.  So handle eithe single
+-    * fd or fd-per-plane case:
+-    */
+-   if (num_fds == 1) {
+-      out->fds[1] = out->fds[0] = fds[0];
+-      if (out->num_planes == 3)
+-         out->fds[2] = fds[0];
++   if (!handle || handle->numFds != ELISH618_NUM_FDS ||
++       handle->numInts != ELISH618_NUM_INTS)
++      return -ENOENT;
++
++   const int *d = handle->data;
++   if ((uint32_t)d[EH_MAGIC] != ELISH618_HANDLE_MAGIC ||
++       d[EH_VER] != ELISH618_HANDLE_VERSION)
++      return -ENOENT;
++
++   uint32_t fourcc = (uint32_t)d[EH_FOURCC];
++   int fd = d[EH_FD];
++   int stride_bytes = d[EH_STRIDE_BYTES];
++   if (fourcc == 0 || fd < 0 || stride_bytes <= 0)
++      return -ENOENT;
++
++   out->drm_fourcc = fourcc;
++   out->modifier = ((uint64_t)(uint32_t)d[EH_MOD_HI] << 32) |
++                   (uint64_t)(uint32_t)d[EH_MOD_LO];
++   out->alloc_size = ((uint64_t)(uint32_t)d[EH_SIZE_HI] << 32) |
++                     (uint64_t)(uint32_t)d[EH_SIZE_LO];
++   out->layer_count = d[EH_LAYERS] > 0 ? (uint64_t)d[EH_LAYERS] : 1;
++   out->fds[0] = fd;
++   out->offsets[0] = 0;
++   out->strides[0] = stride_bytes;
++
++   if (fourcc == DRM_FORMAT_NV12 || fourcc == DRM_FORMAT_NV21) {
++      out->num_planes = 2;
++      out->fds[1] = fd;
++      out->offsets[1] = d[EH_UV_OFFSET];
++      out->strides[1] = d[EH_UV_STRIDE];
++   } else if (fourcc == DRM_FORMAT_YVU420) {
++      out->num_planes = 3;
++      out->fds[1] = fd;
++      out->offsets[1] = d[EH_UV_OFFSET];
++      out->strides[1] = d[EH_UV_STRIDE];
++      out->fds[2] = fd;
++      out->offsets[2] = d[EH_V_OFFSET];
++      out->strides[2] = d[EH_UV_STRIDE];
+    } else {
+-      assert(num_fds == out->num_planes);
+-      out->fds[0] = fds[0];
+-      out->fds[1] = fds[1];
+-      out->fds[2] = fds[2];
++      out->num_planes = 1;
+    }
+ 
+    return 0;
+ }
+ 
++static int
++fallback_gralloc_get_yuv_info(struct u_gralloc *gralloc,
++                              struct u_gralloc_buffer_handle *hnd,
++                              struct u_gralloc_buffer_basic_info *out)
++{
++   (void)gralloc;
++   (void)out;
++   if (hnd->hal_format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED)
++      return -EAGAIN;
++   return -EINVAL;
++}
++
+ static int
+ fallback_gralloc_get_buffer_info(struct u_gralloc *gralloc,
+                                  struct u_gralloc_buffer_handle *hnd,
+@@ -109,6 +134,9 @@ fallback_gralloc_get_buffer_info(struct u_gralloc *gralloc,
+    if (hnd->handle->numFds == 0)
+       return -EINVAL;
+ 
++   if (elish618_get_buffer_info(hnd->handle, out) == 0)
++      return 0;
++
+    if (is_hal_format_yuv(hnd->hal_format)) {
+       int ret = fallback_gralloc_get_yuv_info(gralloc, hnd, out);
+       /*
+@@ -163,12 +191,7 @@ static int
+ destroy(struct u_gralloc *gralloc)
+ {
+    struct fallback_gralloc *gr = (struct fallback_gralloc *)gralloc;
+-   if (gr->gralloc_module) {
+-      dlclose(gr->gralloc_module->common.dso);
+-   }
+-
+    FREE(gr);
+-
+    return 0;
+ }
+ 
+@@ -176,23 +199,11 @@ struct u_gralloc *
+ u_gralloc_fallback_create()
+ {
+    struct fallback_gralloc *gr = CALLOC_STRUCT(fallback_gralloc);
+-   int err = 0;
+-
+-   err = hw_get_module(GRALLOC_HARDWARE_MODULE_ID,
+-                       (const hw_module_t **)&gr->gralloc_module);
+-
+-   if (err) {
+-      mesa_logw(
+-         "No gralloc hwmodule detected (video buffers won't be supported)");
+-   } else if (!gr->gralloc_module->lock_ycbcr) {
+-      mesa_logw("Gralloc doesn't support lock_ycbcr (video buffers won't be "
+-                "supported)");
+-   }
+ 
+    gr->base.ops.get_buffer_basic_info = fallback_gralloc_get_buffer_info;
+    gr->base.ops.destroy = destroy;
+ 
+-   mesa_logi("Using fallback gralloc implementation");
++   mesa_logi("Using elish618 fallback gralloc implementation");
+ 
+    return &gr->base;
+ }
+diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -1372,7 +1372,11 @@ tu_drm_device_init(struct tu_physical_device **out_device,
+    device->instance = instance;
+    device->local_fd = fd;
+ 
+-   device->has_vm_bind = tu_try_enable_vm_bind(fd) == 0;
+-   device->has_sparse = device->has_vm_bind;
++   /* Linux 6.18 drm/msm VM_BIND hits dma_resv AB-BA deadlocks under Android
++    * dma-buf PRIME imports (drm_gem_prime_fd_to_handle -> dma_buf_map_attachment).
++    * Use the mature legacy msm_gem_submit path instead.
++    */
++   device->has_vm_bind = false;
++   device->has_sparse = false;
+ 
+    uint64_t val;
+@@ -1404,8 +1408,12 @@ tu_drm_device_init(struct tu_physical_device **out_device,
+    }
+    device->gmem_base = val;
+ 
+-   device->has_set_iova = !msm_common_get_va_prop(device->local_fd, MSM_PIPE_3D0, &device->va_start, &device->va_size);
+-   device->has_iova_align = device->has_set_iova;
+-   device->has_lazy_bos = device->has_set_iova;
++   /* With VM_BIND disabled on Linux 6.18 drm_gpuvm, userspace MSM_INFO_SET_IOVA
++    * can hit vma->va.addr != iova mismatches on shared PRIME/multi-VkDevice BOs.
++    * Let the kernel manage IOVAs via MSM_INFO_GET_IOVA instead.
++    */
++   device->has_set_iova = false;
++   device->has_iova_align = false;
++   device->has_lazy_bos = false;
+    device->has_raytracing = tu_drm_get_param_or(fd, MSM_PARAM_RAYTRACING, &val, false);
+    device->has_sparse_prr = tu_drm_get_param_or(fd, MSM_PARAM_HAS_PRR, &val, false);
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -724,7 +724,12 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+    bool force_ubwc = false;
+    if (modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+-      assert(!force_linear_tile);
++      /* External UBWC AHB/DMA-BUF buffers must always use tiled UBWC layout
++       * even when Android ANGLE/HWUI requests MUTABLE_FORMAT (no format list)
++       * or LINEAR tiling on A650 where ubwc_all_formats_compatible is false.
++       */
++      force_linear_tile = false;
++      tile_mode = TILE6_3;
+       ubwc_enabled = true;
+       force_ubwc = true;
+    }
+ 

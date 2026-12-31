@@ -8,7 +8,6 @@ import {basename, join} from "node:path";
 import {execFileSync} from "node:child_process";
 import {gzipSync, gunzipSync} from "node:zlib";
 import assert from "node:assert/strict";
-import {mapTurnipBgra} from "./packaging/turnip-bgra.mjs";
 
 const [base, output] = process.argv.slice(2);
 assert(base && output, "node scripts/pack-display.mjs <base images> <staging images>");
@@ -116,7 +115,12 @@ function rebuildBoot(name, {sourceName = name, bootImage = image, overrides = nu
         if (file === "overlay.d/sbin/vulkan.adreno.so") {
             assert(!hasTurnip, "重复的 Turnip 驱动");
             hasTurnip = true;
-            records.push(cpio.subarray(offset, body), pad(mapTurnipBgra(cpio.subarray(body, body + size)), 4));
+            // 直接打包自源码构建的 Mesa 26.3.3 64 位 Turnip（已内置 BGRA、elish618 gralloc 与线性 SYSMEM 修复）
+            const data = readComp("vulkan.adreno.so");
+            const entry = Buffer.from(cpio.subarray(offset, body));
+            entry.write(data.length.toString(16).padStart(8, "0"), 54, 8, "ascii");
+            records.push(entry, pad(data, 4));
+            pending.delete("vulkan.adreno.so");
         } else if (init || manifest || (file === "overlay.d/sbin/" + key && pending.has(key))) {
             const data = init ? updateInit(cpio.toString("utf8", body, body + size), {ksu})
                 : manifest ? updateVendorManifest(cpio.toString("utf8", body, body + size))

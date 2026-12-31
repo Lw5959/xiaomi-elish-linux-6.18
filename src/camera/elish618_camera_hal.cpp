@@ -171,38 +171,92 @@ static void camera_worker_loop(ElishCameraDevice *dev) {
         }
 
         uint64_t ts_ns = monotonic_ns();
-        bool got_hw_frame = poll_and_isp_frame(dev, need_fullres_still,
-                                               rgb_frame, rgb_w, rgb_h,
-                                               still_rgb, still_w, still_h, ts_ns);
+        int jpeg_quality = 94, jpeg_orientation = 0;
+        extract_jpeg_request_params(req.settings, jpeg_quality, jpeg_orientation);
+
+        /* 优先走 Adreno 650 Vulkan Compute GPU ISP 直出全部输出流；失败或关闭时无感回退 CPU 软 ISP */
+        bool gpu_done = false;
+        bool got_hw_frame = false;
+        dev->gpu_af_valid = false;
+
+        const SensorSpec &spec = kSensorSpecs[dev->cam_id];
+        uint32_t rw = dev->active_raw_w ? dev->active_raw_w : spec.raw_width;
+        uint32_t rh = dev->active_raw_h ? dev->active_raw_h : spec.raw_height;
+        struct pollfd pfd { dev->video_fd, POLLIN, 0 };
+        if (poll(&pfd, 1, 500) > 0 && (pfd.revents & POLLIN)) {
+            struct v4l2_plane planes[1] {};
+            struct v4l2_buffer vbuf {};
+            vbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+            vbuf.memory = V4L2_MEMORY_MMAP;
+            vbuf.length = 1;
+            vbuf.m.planes = planes;
+            if (ioctl(dev->video_fd, VIDIOC_DQBUF, &vbuf) == 0 && vbuf.index < dev->v4l2_bufs.size()) {
+                got_hw_frame = true;
+                if (vbuf.timestamp.tv_sec > 0 || vbuf.timestamp.tv_usec > 0) {
+                    ts_ns = (uint64_t)vbuf.timestamp.tv_sec * 1000000000ULL +
+                            (uint64_t)vbuf.timestamp.tv_usec * 1000ULL;
+                }
+                if (dev->callbacks && dev->callbacks->notify) {
+                    camera3_notify_msg_t shutter {};
+                    shutter.type = CAMERA3_MSG_SHUTTER;
+                    shutter.message.shutter.frame_number = req.frame_number;
+                    shutter.message.shutter.timestamp = ts_ns;
+                    dev->callbacks->notify(dev->callbacks, &shutter);
+                }
+                for (auto &sb : req.out_bufs) {
+                    wait_and_close_fence(sb.acquire_fence);
+                    sb.release_fence = -1;
+                }
+
+                const auto *raw = static_cast<const uint8_t *>(dev->v4l2_bufs[vbuf.index].addr);
+                bool is_bggr = (dev->raw_pixfmt == V4L2_PIX_FMT_SBGGR10P);
+                gpu_done = gpu_isp_process_frame(dev, raw, dev->raw_stride, rw, rh, is_bggr,
+                                                 req.out_bufs, jpeg_quality, jpeg_orientation);
+                if (!gpu_done) {
+                    dev->gpu_af_valid = false;
+                    unpack_and_isp_bayer10p(raw, dev->raw_stride, rw, rh,
+                                            is_bggr, dev->isp, rgb_frame, rgb_w, rgb_h, dev->sensor_fd);
+                    if (need_fullres_still) {
+                        still_w = rw;
+                        still_h = rh;
+                        demosaic_fullres_bayer10p(raw, dev->raw_stride, rw, rh, is_bggr, dev->isp, still_rgb);
+                    }
+                }
+                ioctl(dev->video_fd, VIDIOC_QBUF, &vbuf);
+            }
+        }
+
         if (!got_hw_frame && rgb_frame.empty()) {
             ALOGW("Camera %d timed out waiting for V4L2 frame %u", dev->cam_id, req.frame_number);
             fail_pending_request(dev, req);
             continue;
         }
 
-        int jpeg_quality = 94, jpeg_orientation = 0;
-        extract_jpeg_request_params(req.settings, jpeg_quality, jpeg_orientation);
-
-        /* 1. 先发送 SHUTTER 通知 */
-        if (dev->callbacks && dev->callbacks->notify) {
-            camera3_notify_msg_t shutter {};
-            shutter.type = CAMERA3_MSG_SHUTTER;
-            shutter.message.shutter.frame_number = req.frame_number;
-            shutter.message.shutter.timestamp = ts_ns;
-            dev->callbacks->notify(dev->callbacks, &shutter);
+        if (!got_hw_frame) {
+            if (dev->callbacks && dev->callbacks->notify) {
+                camera3_notify_msg_t shutter {};
+                shutter.type = CAMERA3_MSG_SHUTTER;
+                shutter.message.shutter.frame_number = req.frame_number;
+                shutter.message.shutter.timestamp = ts_ns;
+                dev->callbacks->notify(dev->callbacks, &shutter);
+            }
+            for (auto &sb : req.out_bufs) {
+                wait_and_close_fence(sb.acquire_fence);
+                sb.release_fence = -1;
+            }
         }
 
-        /* 2. 填充每个输出流缓冲区（拍照 BLOB 流采用 1:1 全尺寸边缘去马赛克源图像） */
-        for (auto &sb : req.out_bufs) {
-            wait_and_close_fence(sb.acquire_fence);
-            sb.release_fence = -1;
-            bool is_blob = (sb.stream && sb.stream->format == HAL_PF_BLOB && !still_rgb.empty());
-            const auto &src_rgb = is_blob ? still_rgb : rgb_frame;
-            uint32_t sw = is_blob ? still_w : rgb_w;
-            uint32_t sh = is_blob ? still_h : rgb_h;
-            bool ok = fill_stream_buffer(dev->cam_id, sb, src_rgb, sw, sh,
-                                         jpeg_quality, jpeg_orientation);
-            sb.status = ok ? CAMERA3_BUFFER_STATUS_OK : CAMERA3_BUFFER_STATUS_ERROR;
+        if (!gpu_done) {
+            /* CPU 回退路径：填充每个输出流缓冲区（拍照 BLOB 流采用 1:1 全尺寸边缘去马赛克源图像） */
+            for (auto &sb : req.out_bufs) {
+                bool is_blob = (sb.stream && sb.stream->format == HAL_PF_BLOB && !still_rgb.empty());
+                const auto &src_rgb = is_blob ? still_rgb : rgb_frame;
+                uint32_t sw = is_blob ? still_w : rgb_w;
+                uint32_t sh = is_blob ? still_h : rgb_h;
+                bool ok = fill_stream_buffer(dev->cam_id, sb, src_rgb, sw, sh,
+                                             jpeg_quality, jpeg_orientation);
+                sb.status = ok ? CAMERA3_BUFFER_STATUS_OK : CAMERA3_BUFFER_STATUS_ERROR;
+            }
         }
 
         /* 3. 构建并回传 CaptureResult 元数据（预留充足容量以确保 SENSOR_TIMESTAMP 等结果标签必定写入） */

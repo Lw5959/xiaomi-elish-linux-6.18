@@ -25,6 +25,9 @@ export const components = new Map([
     }),
     ["audio64.primary.kona.so", "build/graphics/lib64/audio.primary.kona.so"],
     ["audio32.primary.kona.so", "build/graphics/lib32/audio.primary.kona.so"],
+    ["camera.qcom.so", "build/graphics/lib64/camera.qcom.so"],
+    ["vulkan.adreno.so", "build/graphics/vulkan.adreno.so"],
+    ["vulkan32.adreno.so", "build/graphics/lib32/vulkan.adreno.so"],
 ]);
 for (const name of ["ashmem_linux", "elish_dual_fg", "qcomtee", "nt36523_ts", "v4l2-mem2mem", "venus-core",
                     "venus-dec", "venus-enc", "videobuf2-dma-contig"]) {
@@ -77,7 +80,7 @@ if (!useMiTee) {
         components.set("miface__" + file, join("scripts/ramdisk", file));
     extraFiles.push(...Array.from(components.keys()).filter(name => name.startsWith("miface__")));
 }
-extraFiles.push("elish618_common.sh", "elish618_otg.sh", "elish618_office_index.sh", "elish618_wifi_only.xml", "elish618_mediadrm.sh");
+extraFiles.push("elish618_common.sh", "elish618_otg.sh", "elish618_office_index.sh", "elish618_wifi_only.xml", "elish618_mediadrm.sh", "vulkan32.adreno.so");
 
 // 从当前停用清单生成服务覆盖，避免旧模板继续屏蔽已经恢复的原厂服务。
 export function updateInit(old, {ksu = false} = {}) {

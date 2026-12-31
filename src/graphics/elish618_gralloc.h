@@ -84,6 +84,10 @@ enum {
 #define E6_DRM_FORMAT_YVU420        E6_FOURCC('Y','V','1','2')
 #define E6_DRM_FORMAT_R8            E6_FOURCC('R','8',' ',' ')
 
+/* 高通 UBWC 3.0 (Adreno 650 + SM8250 DPU1 共同支持的硬件瓦片无损压缩修饰符) */
+#define E6_DRM_FORMAT_MOD_LINEAR          0ULL
+#define E6_DRM_FORMAT_MOD_QCOM_COMPRESSED 0x0500000000000001ULL
+
 static inline uint32_t e6_align_up(uint32_t val, uint32_t align) {
     return (val + align - 1U) & ~(align - 1U);
 }
@@ -107,6 +111,7 @@ typedef struct elish618_layout {
     uint32_t uv_stride;
     uint32_t v_offset;
     uint64_t total_size;
+    uint64_t modifier;
 } elish618_layout_t;
 
 static inline int elish618_calc_layout(uint32_t width, uint32_t height,
@@ -130,6 +135,7 @@ static inline int elish618_calc_layout(uint32_t width, uint32_t height,
     out->uv_offset = 0;
     out->uv_stride = 0;
     out->v_offset  = 0;
+    out->modifier  = E6_DRM_FORMAT_MOD_LINEAR;
 
     switch (fmt) {
     case HAL_PF_RGBA_8888:
@@ -222,6 +228,50 @@ static inline int elish618_calc_layout(uint32_t width, uint32_t height,
     uint64_t raw = (uint64_t)out->stride_bytes * ah * layers;
     out->total_size = (raw + 4095ULL) & ~4095ULL;
     return 0;
+}
+
+/*
+ * 对纯 GPU / HWC 显示合成的 32-bit RGBA/RGBX 缓冲切换为高通 UBWC 3.0 瓦片压缩布局：
+ * 精确对齐 Mesa 26.3.3 fd6_layout.c (cpp=4, 16x4 block, 256B stride, 16-line height,
+ * 64x16 meta tile) 与主线 Linux 6.18 dpu_formats.c (VENUS_RGB_*_UBWC)，消除横屏
+ * ROT_90 线性纹理采样缓存失效并显著降低 LPDDR5 带宽占用。
+ */
+static inline void elish618_try_enable_ubwc(uint32_t width, uint32_t height,
+                                            uint32_t layers, uint64_t usage,
+                                            elish618_layout_t *out) {
+    if (!out || layers != 1 || width < 64 || height < 64) return;
+    if (out->resolved_format != HAL_PF_RGBA_8888 &&
+        out->resolved_format != HAL_PF_RGBX_8888) {
+        return;
+    }
+    /* 禁止对任何带 CPU 读写、相机、编解码、传感器或受保护标志的缓冲启用 UBWC */
+    const uint64_t kCpuMask = 0xFFULL;
+    const uint64_t kNonUbwcMask = (1ULL << 14) | /* PROTECTED */
+                                  (1ULL << 16) | /* VIDEO_ENCODE */
+                                  (1ULL << 17) | /* CAMERA_WRITE */
+                                  (1ULL << 18) | /* CAMERA_READ */
+                                  (1ULL << 22) | /* VIDEO_DECODE */
+                                  (1ULL << 23) | /* SENSOR_DIRECT */
+                                  (1ULL << 24);  /* GPU_DATA_BUFFER */
+    const uint64_t kGpuDisplayMask = (1ULL << 9) | /* GPU_FRAMEBUFFER */
+                                     (1ULL << 11); /* COMPOSER_OVERLAY */
+    if ((usage & kCpuMask) != 0) return;
+    if ((usage & kNonUbwcMask) != 0) return;
+    if ((usage & kGpuDisplayMask) == 0) return;
+
+    uint32_t stride_px = e6_align_up(width, 64);
+    uint32_t stride_bytes = stride_px * 4U; /* 256B 对齐 */
+    uint32_t scanlines = e6_align_up(height, 16);
+    uint64_t pixel_size = ((uint64_t)stride_bytes * scanlines + 4095ULL) & ~4095ULL;
+
+    uint32_t meta_stride = e6_align_up((width + 15U) / 16U, 64);
+    uint32_t meta_scanlines = e6_align_up((height + 3U) / 4U, 16);
+    uint64_t meta_size = ((uint64_t)meta_stride * meta_scanlines + 4095ULL) & ~4095ULL;
+
+    out->stride_px = stride_px;
+    out->stride_bytes = stride_bytes;
+    out->total_size = meta_size + pixel_size;
+    out->modifier = E6_DRM_FORMAT_MOD_QCOM_COMPRESSED;
 }
 
 #endif /* ELISH618_GRALLOC_H */

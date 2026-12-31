@@ -318,8 +318,15 @@ void stop_v4l2_pipeline(ElishCameraDevice *dev) {
         close(dev->video_fd);
         dev->video_fd = -1;
     }
+    /* 必须在关闭 sensor_fd（切断共享供电与 CCI 时钟）之前，先把 VCM 音圈柔和归零并关闭 lens_fd，
+     * 防止镜头断电瞬间从对焦位硬砸回机械零点发声并触发内核 dw9714 27 次 I2C write fail 超时。
+     */
+    if (dev->lens_fd >= 0) {
+        set_vcm_focus_dac(dev, 0);
+        close(dev->lens_fd);
+        dev->lens_fd = -1;
+    }
     if (dev->sensor_fd >= 0) { close(dev->sensor_fd); dev->sensor_fd = -1; }
-    if (dev->lens_fd >= 0) { close(dev->lens_fd); dev->lens_fd = -1; }
     if (dev->cam_torch_on) {
         write_flash_torch_hw(false);
         dev->cam_torch_on = false;
@@ -328,9 +335,23 @@ void stop_v4l2_pipeline(ElishCameraDevice *dev) {
 
 void set_vcm_focus_dac(ElishCameraDevice *dev, int32_t dac) {
     if (dev->lens_fd < 0) return;
-    int32_t clamped = std::clamp(dac, dev->focus_min, dev->focus_max);
-    struct v4l2_control ctrl { V4L2_CID_FOCUS_ABSOLUTE, clamped };
-    if (ioctl(dev->lens_fd, VIDIOC_S_CTRL, &ctrl) == 0) dev->focus_cur = clamped;
+    int32_t target = std::clamp(dac, dev->focus_min, dev->focus_max);
+    int32_t cur = dev->focus_cur;
+    /* 主线 dw9714.c 使用无硬件斜率阻尼的直推模式 (S=0x0)，大步跳变会导致 VCM 弹簧共振发声；
+     * 改为 24 DAC / 800us 软件微步斜坡移动，显著抑制线圈共振与撞击声。
+     */
+    if (cur >= dev->focus_min && cur <= dev->focus_max && abs(target - cur) > 24) {
+        int32_t step = (target > cur) ? 24 : -24;
+        while (abs(target - cur) > 24) {
+            cur += step;
+            struct v4l2_control c { V4L2_CID_FOCUS_ABSOLUTE, cur };
+            if (ioctl(dev->lens_fd, VIDIOC_S_CTRL, &c) != 0) break;
+            dev->focus_cur = cur;
+            usleep(800);
+        }
+    }
+    struct v4l2_control ctrl { V4L2_CID_FOCUS_ABSOLUTE, target };
+    if (ioctl(dev->lens_fd, VIDIOC_S_CTRL, &ctrl) == 0) dev->focus_cur = target;
 }
 
 bool start_v4l2_pipeline(ElishCameraDevice *dev) {

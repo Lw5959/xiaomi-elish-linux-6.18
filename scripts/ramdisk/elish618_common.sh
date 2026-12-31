@@ -55,10 +55,11 @@ if [ ! -s /dev/elish618_ov/elish_common.prop ]; then
     'debug.sf.enable_advanced_sf_phase_offset=0' \
     'debug.sf.enable_gl_backpressure=0' \
     'debug.sf.disable_backpressure=0' \
+    'debug.sf.predict_hwc_composition_strategy=1' \
     'debug.sf.use_phase_offsets_as_durations=1' \
     'debug.sf.late.sf.duration=5500000' \
     'debug.sf.early.sf.duration=6500000' \
-    'debug.sf.earlyGl.sf.duration=12500000' \
+    'debug.sf.earlyGl.sf.duration=7500000' \
     'debug.sf.late.app.duration=8000000' \
     'debug.sf.early.app.duration=8000000' \
     'debug.sf.earlyGl.app.duration=8000000' \

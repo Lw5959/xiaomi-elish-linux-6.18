@@ -1,29 +1,3 @@
---- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
-+++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
-@@ -368,8 +368,8 @@
- 		*value = adreno_gpu->info->gmem;
- 		return 0;
- 	case MSM_PARAM_GMEM_BASE:
--		if (adreno_is_a650_family(adreno_gpu) ||
--		    adreno_is_a740_family(adreno_gpu))
-+		/* Restore 0x100000 GMEM base on A650 for Mesa 25.0 Turnip compatibility */
-+		if (adreno_is_a740_family(adreno_gpu))
- 			*value = 0;
- 		else
- 			*value = 0x100000;
---- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
-+++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
-@@ -1262,8 +1262,8 @@
- 		gpu_write64(gpu, REG_A6XX_UCHE_WRITE_THRU_BASE, adreno_gpu->uche_trap_base);
- 	}
- 
--	if (!(adreno_is_a650_family(adreno_gpu) ||
--	      adreno_is_a702(adreno_gpu) ||
-+	/* Program UCHE_GMEM_RANGE_MIN/MAX on A650 so Mesa 25.0 tile writes stay in GMEM */
-+	if (!(adreno_is_a702(adreno_gpu) ||
- 	      adreno_is_a730(adreno_gpu))) {
- 		gmem_range_min = adreno_is_a740_family(adreno_gpu) ? SZ_16M : SZ_1M;
- 
 --- a/drivers/power/supply/bq27xxx_battery.c
 +++ b/drivers/power/supply/bq27xxx_battery.c
 @@ -1138,7 +1138,8 @@

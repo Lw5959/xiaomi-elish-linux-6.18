@@ -98,6 +98,7 @@ struct DrmFb {
     uint32_t stride_bytes = 0;
     uint32_t fourcc = 0;
     int      dmabuf_fd = -1;
+    uint64_t modifier = 0;
 };
 
 // 单个 DRM 硬件平面的属性句柄，供多平面原子叠加与验证使用。

@@ -1,0 +1,138 @@
+#version 450
+/*
+ * isp_scale_output.comp — Adreno 650 Vulkan Compute GPU ISP 阶段 3
+ *
+ * 职责：
+ * 直接在 GPU 上对阶段 2 输出的降噪锐化图像执行等比居中裁剪、水平/垂直翻转、
+ * 双线性插值缩放与色彩空间转换，按 32 位对齐合并写入目标缓冲：
+ *   - out_mode=0: NV12 (BT.601 limited-range Y + UV，每线程处理 4x2 像素块，2x2 均值色度降采样)
+ *   - out_mode=1: NV21 (BT.601 limited-range Y + VU)
+ *   - out_mode=2: RGBA8888 (每线程 1 像素)
+ */
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcRgba {
+    uint src_px[];
+};
+
+layout(std430, binding = 1) writeonly buffer DstWords {
+    uint dst_u32[];
+};
+
+layout(push_constant) uniform IspPass3Params {
+    uint src_w;
+    uint src_h;
+    uint dst_w;
+    uint dst_h;
+    uint off_x;
+    uint off_y;
+    uint crop_w;
+    uint crop_h;
+    uint y_stride;   /* 字节跨距，须为 4 的倍数 */
+    uint uv_offset;  /* UV 平面字节偏移，须为 4 的倍数 */
+    uint uv_stride;  /* UV 平面字节跨距，须为 4 的倍数 */
+    uint flip_mask;  /* bit0: 水平镜像, bit1: 垂直翻转 */
+    uint out_mode;   /* 0: NV12, 1: NV21, 2: RGBA8 */
+} pc;
+
+vec3 fetch_src(int x, int y) {
+    int cx = clamp(x, 0, int(pc.src_w) - 1);
+    int cy = clamp(y, 0, int(pc.src_h) - 1);
+    return unpackUnorm4x8(src_px[uint(cy) * pc.src_w + uint(cx)]).rgb;
+}
+
+vec3 sample_bilinear(uint dx, uint dy) {
+    uint cdx = min(dx, pc.dst_w - 1u);
+    uint cdy = min(dy, pc.dst_h - 1u);
+    uint rx = ((pc.flip_mask & 1u) != 0u) ? (pc.dst_w - 1u - cdx) : cdx;
+    uint ry = ((pc.flip_mask & 2u) != 0u) ? (pc.dst_h - 1u - cdy) : cdy;
+
+    float sx = float(pc.off_x) + ((float(rx) + 0.5) * float(pc.crop_w) / float(pc.dst_w) - 0.5);
+    float sy = float(pc.off_y) + ((float(ry) + 0.5) * float(pc.crop_h) / float(pc.dst_h) - 0.5);
+    sx = clamp(sx, 0.0, float(pc.src_w - 1u));
+    sy = clamp(sy, 0.0, float(pc.src_h - 1u));
+
+    int x0 = int(floor(sx));
+    int y0 = int(floor(sy));
+    float fx = sx - float(x0);
+    float fy = sy - float(y0);
+
+    vec3 top = mix(fetch_src(x0, y0), fetch_src(x0 + 1, y0), fx);
+    vec3 bot = mix(fetch_src(x0, y0 + 1), fetch_src(x0 + 1, y0 + 1), fx);
+    return mix(top, bot, fy);
+}
+
+uint rgb_to_y8(vec3 c) {
+    float r = c.r * 255.0;
+    float g = c.g * 255.0;
+    float b = c.b * 255.0;
+    float yv = (66.0 * r + 129.0 * g + 25.0 * b + 128.0) * (1.0 / 256.0) + 16.0;
+    return uint(clamp(int(yv), 16, 235));
+}
+
+void rgb_to_uv8(vec3 c, out uint u8, out uint v8) {
+    float r = c.r * 255.0;
+    float g = c.g * 255.0;
+    float b = c.b * 255.0;
+    float cb = (-38.0 * r - 74.0 * g + 112.0 * b + 128.0) * (1.0 / 256.0) + 128.0;
+    float cr = (112.0 * r - 94.0 * g -  18.0 * b + 128.0) * (1.0 / 256.0) + 128.0;
+    u8 = uint(clamp(int(cb), 16, 240));
+    v8 = uint(clamp(int(cr), 16, 240));
+}
+
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+
+    if (pc.out_mode == 2u) {
+        if (gx >= pc.dst_w || gy >= pc.dst_h) return;
+        vec3 rgb = sample_bilinear(gx, gy);
+        dst_u32[(gy * (pc.y_stride >> 2u)) + gx] = packUnorm4x8(vec4(rgb, 1.0));
+        return;
+    }
+
+    /* NV12 / NV21：每线程处理 4x2 像素块，保证 Y 与 UV 均为 32 位整字写入 */
+    uint x0 = gx * 4u;
+    uint y0 = gy * 2u;
+    if (x0 >= pc.dst_w || y0 >= pc.dst_h) return;
+
+    vec3 p00 = sample_bilinear(x0 + 0u, y0);
+    vec3 p01 = sample_bilinear(x0 + 1u, y0);
+    vec3 p02 = sample_bilinear(x0 + 2u, y0);
+    vec3 p03 = sample_bilinear(x0 + 3u, y0);
+
+    uint yword0 = rgb_to_y8(p00) |
+                  (rgb_to_y8(p01) << 8u) |
+                  (rgb_to_y8(p02) << 16u) |
+                  (rgb_to_y8(p03) << 24u);
+    dst_u32[(y0 * pc.y_stride + x0) >> 2u] = yword0;
+
+    vec3 p10 = p00, p11 = p01, p12 = p02, p13 = p03;
+    if (y0 + 1u < pc.dst_h) {
+        p10 = sample_bilinear(x0 + 0u, y0 + 1u);
+        p11 = sample_bilinear(x0 + 1u, y0 + 1u);
+        p12 = sample_bilinear(x0 + 2u, y0 + 1u);
+        p13 = sample_bilinear(x0 + 3u, y0 + 1u);
+        uint yword1 = rgb_to_y8(p10) |
+                      (rgb_to_y8(p11) << 8u) |
+                      (rgb_to_y8(p12) << 16u) |
+                      (rgb_to_y8(p13) << 24u);
+        dst_u32[((y0 + 1u) * pc.y_stride + x0) >> 2u] = yword1;
+    }
+
+    /* 2x2 块均值计算色度，显著减少细纹理处的色度锯齿与伪彩 */
+    vec3 avg_l = (p00 + p01 + p10 + p11) * 0.25;
+    vec3 avg_r = (p02 + p03 + p12 + p13) * 0.25;
+    uint u0, v0, u1, v1;
+    rgb_to_uv8(avg_l, u0, v0);
+    rgb_to_uv8(avg_r, u1, v1);
+
+    uint uvword;
+    if (pc.out_mode == 1u) {
+        uvword = v0 | (u0 << 8u) | (v1 << 16u) | (u1 << 24u);
+    } else {
+        uvword = u0 | (v0 << 8u) | (u1 << 16u) | (v1 << 24u);
+    }
+    dst_u32[(pc.uv_offset + (y0 >> 1u) * pc.uv_stride + x0) >> 2u] = uvword;
+}

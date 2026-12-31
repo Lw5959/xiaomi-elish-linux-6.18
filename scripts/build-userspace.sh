@@ -90,8 +90,40 @@ for soname in libGLESv2.so libGLESv3.so; do
     -o "${GFX_OUT}/lib64/${soname}"
 done
 
-echo "==> 相机 HAL 和 JNI 兼容层"
+echo "==> 相机 HAL、Adreno GPU ISP 着色器和 JNI 兼容层"
+GLSLC_BIN="$(ls -1 "${NDK_DIR}/shader-tools/"*/glslc 2>/dev/null | head -n 1 || true)"
+if [ ! -x "${GLSLC_BIN}" ]; then
+  GLSLC_BIN="$(command -v glslc || true)"
+fi
+if [ ! -x "${GLSLC_BIN}" ]; then
+  echo "错误: 未找到 glslc（用于编译 Vulkan Compute GPU ISP 着色器）" >&2
+  exit 1
+fi
+python3 - "${GLSLC_BIN}" build/camera_isp_shaders.inc <<'PY'
+import pathlib, struct, subprocess, sys, tempfile
+glslc, out_path = sys.argv[1], pathlib.Path(sys.argv[2])
+shaders = [
+    ("kSpvIspDemosaic3a", "src/camera/shaders/isp_demosaic_3a.comp"),
+    ("kSpvIspDenoiseSharpen", "src/camera/shaders/isp_denoise_sharpen.comp"),
+    ("kSpvIspScaleOutput", "src/camera/shaders/isp_scale_output.comp"),
+]
+parts = ["/* 由 scripts/build-userspace.sh 通过 glslc 自动生成，请勿手工修改 */\n#pragma once\n#include <stdint.h>\n"]
+with tempfile.TemporaryDirectory() as td:
+    for sym, src in shaders:
+        spv = pathlib.Path(td) / (sym + ".spv")
+        subprocess.run([glslc, "-O", "--target-env=vulkan1.1", "-Werror", "-o", str(spv), src], check=True)
+        raw = spv.read_bytes()
+        assert len(raw) % 4 == 0
+        words = struct.unpack("<%dI" % (len(raw) // 4), raw)
+        parts.append(f"static const uint32_t {sym}[{len(words)}] = {{\n")
+        for i in range(0, len(words), 8):
+            parts.append("    " + ", ".join(f"0x{w:08x}U" for w in words[i:i+8]) + ",\n")
+        parts.append("};\n")
+out_path.write_text("".join(parts))
+PY
+
 "${CLANGXX64}" -std=c++20 -O2 -fPIC -shared -static-libstdc++ -Wall -Wextra -Werror \
+  -I"build" \
   -I"src" \
   -Isrc/include \
   -Isrc/camera \
@@ -216,7 +248,8 @@ echo "==> 蓝牙服务和传感器 FastRPC"
   -o "${GFX_OUT}/elish618_hexagonrpcd"
 
 echo "==> 软件 KeyMint 和 Turnip 校验"
-if [ -f "${GFX_OUT}/vulkan.adreno.so" ]; then
+# Mesa 26.3.3 源码构建版已内置线性附件 SYSMEM 与 BGRA 支持，仅对旧版 Mesa 25.0.3 预编译库应用二进制修补。
+if [ -f "${GFX_OUT}/vulkan.adreno.so" ] && grep -aq "Mesa 25\.0\.3" "${GFX_OUT}/vulkan.adreno.so"; then
   python3 scripts/patch-turnip-linear-sysmem.py --target "${GFX_OUT}/vulkan.adreno.so"
 fi
 "${CLANG64}" -O2 -fPIE -nostartfiles \
