@@ -55,3 +55,9 @@ See [`docs/REFERENCES.md`](docs/REFERENCES.md) for detailed component mapping an
 - Always back up and verify your device's stock `boot`, `vendor_boot`, and `dtbo` partitions via `./scripts/backup-device.sh` before flashing.
 
 See [face component licenses](docs/FACE-LICENSES.txt) for OpenCV, YuNet, SFace and libc++.
+
+## Sponsor
+
+This project is completely free and open source. If this mainline Linux 6.18 + HyperOS 4 port for Xiaomi Pad 5 Pro helped you, voluntary sponsorship is appreciated:
+
+<img src="docs/images/sponsor-wechat.jpg" alt="WeChat Sponsor QR" width="240" />

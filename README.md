@@ -41,3 +41,9 @@ K81A v4 使用原厂 Gatekeeper 和 Keymaster。仓库保留[软件 Gatekeeper](
 ## 许可与上游
 
 原创代码和内核补丁默认采用 [GPL-2.0-only](LICENSE)。第三方组件沿用上游许可，详见 [NOTICE](NOTICE)、[上游来源与贡献者](docs/REFERENCES.md)、[HexagonRPC 许可](src/hexagonrpc/COPYING) 和[人脸组件许可](docs/FACE-LICENSES.txt)。
+
+## 赞赏支持
+
+本项目完全免费开源，如果这个 Linux 6.18 主线移植与澎湃 OS 4 适配帮到了你，欢迎自愿赞赏支持持续维护与外设适配：
+
+<img src="docs/images/sponsor-wechat.jpg" alt="微信赞赏码" width="240" />
