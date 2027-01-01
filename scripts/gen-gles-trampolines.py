@@ -20,8 +20,9 @@ def main() -> int:
         if line.strip()
     ]
 
-    # glLinkProgram 由 C 层直接实现以修正无显式 location 的顶点属性绑定，其余符号生成汇编尾跳板
-    forwarded = [sym for sym in symbols if sym != "glLinkProgram"]
+    # glLinkProgram 与 glShaderSource 由 C 层直接实现（分别修正顶点属性绑定与兼容剥离非 YUV 着色器的冗余扩展声明），其余符号生成汇编尾跳板
+    intercepted = {"glLinkProgram", "glShaderSource"}
+    forwarded = [sym for sym in symbols if sym not in intercepted]
 
     asm_lines = [
         "// 自动生成的 AArch64 GLES 转发跳板，请勿手工编辑",

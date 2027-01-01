@@ -187,4 +187,114 @@ inline const ElishCodecDesc* findDecoderByName(const std::string& name) {
     return nullptr;
 }
 
+struct ElishEncoderDesc {
+    ElishCodecId id;
+    const char* name;
+    const char* alias;
+    const char* mediaType;
+    uint32_t v4l2Fourcc;
+    uint32_t minWidth;
+    uint32_t minHeight;
+    uint32_t maxWidth;
+    uint32_t maxHeight;
+    uint32_t maxBitrate;
+    uint32_t rank;
+    bool hasAnnexBCsd;
+    C2Config::profile_t defaultProfile;
+    C2Config::level_t defaultLevel;
+    std::vector<uint32_t> profiles;
+    std::vector<uint32_t> levels;
+};
+
+// 返回 SM8250 主线 Venus (/dev/video* qcom-venus-encoder) 支持的硬件编码器描述表。
+// 与 /vendor/etc/media_codecs_c2.xml 对齐，rank=100 优先于软件编码器 (512)。
+inline const std::vector<ElishEncoderDesc>& getSupportedEncoders() {
+    static const std::vector<ElishEncoderDesc> kEncoders = {
+        {
+            ElishCodecId::Avc,
+            "c2.qti.avc.encoder",
+            "OMX.qcom.video.encoder.avc",
+            "video/avc",
+            V4L2_PIX_FMT_H264,
+            128, 128, 4096, 2304,
+            120000000u,
+            100,
+            true,
+            C2Config::PROFILE_AVC_HIGH,
+            C2Config::LEVEL_AVC_4_1,
+            {
+                C2Config::PROFILE_AVC_BASELINE,
+                C2Config::PROFILE_AVC_CONSTRAINED_BASELINE,
+                C2Config::PROFILE_AVC_MAIN,
+                C2Config::PROFILE_AVC_HIGH,
+                C2Config::PROFILE_AVC_CONSTRAINED_HIGH,
+            },
+            {
+                C2Config::LEVEL_AVC_1,   C2Config::LEVEL_AVC_1B,  C2Config::LEVEL_AVC_1_1,
+                C2Config::LEVEL_AVC_1_2, C2Config::LEVEL_AVC_1_3, C2Config::LEVEL_AVC_2,
+                C2Config::LEVEL_AVC_2_1, C2Config::LEVEL_AVC_2_2, C2Config::LEVEL_AVC_3,
+                C2Config::LEVEL_AVC_3_1, C2Config::LEVEL_AVC_3_2, C2Config::LEVEL_AVC_4,
+                C2Config::LEVEL_AVC_4_1, C2Config::LEVEL_AVC_4_2, C2Config::LEVEL_AVC_5,
+                C2Config::LEVEL_AVC_5_1, C2Config::LEVEL_AVC_5_2,
+            },
+        },
+        {
+            ElishCodecId::Hevc,
+            "c2.qti.hevc.encoder",
+            "OMX.qcom.video.encoder.hevc",
+            "video/hevc",
+            V4L2_PIX_FMT_HEVC,
+            128, 128, 4096, 2304,
+            120000000u,
+            100,
+            true,
+            C2Config::PROFILE_HEVC_MAIN,
+            C2Config::LEVEL_HEVC_MAIN_4_1,
+            {
+                C2Config::PROFILE_HEVC_MAIN,
+                C2Config::PROFILE_HEVC_MAIN_STILL,
+            },
+            {
+                C2Config::LEVEL_HEVC_MAIN_1,   C2Config::LEVEL_HEVC_MAIN_2,
+                C2Config::LEVEL_HEVC_MAIN_2_1, C2Config::LEVEL_HEVC_MAIN_3,
+                C2Config::LEVEL_HEVC_MAIN_3_1, C2Config::LEVEL_HEVC_MAIN_4,
+                C2Config::LEVEL_HEVC_MAIN_4_1, C2Config::LEVEL_HEVC_MAIN_5,
+                C2Config::LEVEL_HEVC_MAIN_5_1, C2Config::LEVEL_HEVC_MAIN_5_2,
+                C2Config::LEVEL_HEVC_HIGH_4,   C2Config::LEVEL_HEVC_HIGH_4_1,
+                C2Config::LEVEL_HEVC_HIGH_5,   C2Config::LEVEL_HEVC_HIGH_5_1,
+                C2Config::LEVEL_HEVC_HIGH_5_2,
+            },
+        },
+        {
+            ElishCodecId::Vp8,
+            "c2.qti.vp8.encoder",
+            "OMX.qcom.video.encoder.vp8",
+            "video/x-vnd.on2.vp8",
+            V4L2_PIX_FMT_VP8,
+            128, 128, 4096, 2304,
+            70000000u,
+            100,
+            false,
+            C2Config::PROFILE_VP8_0,
+            C2Config::LEVEL_UNUSED,
+            {
+                C2Config::PROFILE_VP8_0,
+            },
+            {
+                C2Config::LEVEL_UNUSED,
+            },
+        },
+    };
+    return kEncoders;
+}
+
+inline const ElishEncoderDesc* findEncoderByName(const std::string& name) {
+    for (const auto& e : getSupportedEncoders()) {
+        if (name == e.name || (e.alias && name == e.alias)) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
 }  // namespace elish618

@@ -1,5 +1,13 @@
 #include "drm_display.h"
 
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+
+static constexpr float kDfSaturateSCurve = 0.12f;
+static constexpr float kDfGameSCurve     = 0.14f;
+static constexpr float kDfSatToSCurveK   = 0.64f;
+
 DrmDisplay g_drm;
 
 uint32_t DrmDisplay::find_prop(uint32_t obj_id, uint32_t obj_type, const char* name) {
@@ -54,6 +62,12 @@ bool DrmDisplay::init() {
         for (const char* path : paths) {
             int f = open(path, O_RDWR | O_CLOEXEC);
             if (f < 0) continue;
+            /* 必须在 drmModeGetResources 之前开启 UNIVERSAL_PLANES / ATOMIC / WRITEBACK_CONNECTORS，
+             * 否则内核会隐藏 DRM_MODE_CONNECTOR_WRITEBACK 连接器导致 wb_supported=0。 */
+            drmSetMaster(f);
+            drmSetClientCap(f, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+            drmSetClientCap(f, DRM_CLIENT_CAP_ATOMIC, 1);
+            (void)drmSetClientCap(f, DRM_CLIENT_CAP_WRITEBACK_CONNECTORS, 1);
             drmModeResPtr res = drmModeGetResources(f);
             if (!res || res->count_connectors == 0) {
                 if (res) drmModeFreeResources(res);
@@ -64,19 +78,28 @@ bool DrmDisplay::init() {
             ALOGI("opened DRM KMS device %s (conns=%d crtcs=%d)", path,
                   res->count_connectors, res->count_crtcs);
 
-            drmSetMaster(fd);
-            drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
-            drmSetClientCap(fd, DRM_CLIENT_CAP_ATOMIC, 1);
-
             drmModeConnectorPtr chosen = nullptr;
+            uint32_t found_wb_conn = 0;
+            uint32_t found_wb_possible_crtcs = 0;
             for (int i = 0; i < res->count_connectors; i++) {
                 drmModeConnectorPtr c = drmModeGetConnector(fd, res->connectors[i]);
                 if (!c) continue;
+                if (c->connector_type == DRM_MODE_CONNECTOR_WRITEBACK && found_wb_conn == 0) {
+                    found_wb_conn = c->connector_id;
+                    for (int ei = 0; ei < c->count_encoders; ei++) {
+                        drmModeEncoderPtr enc = drmModeGetEncoder(fd, c->encoders[ei]);
+                        if (enc) {
+                            found_wb_possible_crtcs |= enc->possible_crtcs;
+                            drmModeFreeEncoder(enc);
+                        }
+                    }
+                    drmModeFreeConnector(c);
+                    continue;
+                }
                 if (c->connection == DRM_MODE_CONNECTED && c->count_modes > 0) {
                     if (!chosen || c->connector_type == DRM_MODE_CONNECTOR_DSI) {
                         if (chosen) drmModeFreeConnector(chosen);
                         chosen = c;
-                        if (c->connector_type == DRM_MODE_CONNECTOR_DSI) break;
                         continue;
                     }
                 }
@@ -125,6 +148,17 @@ bool DrmDisplay::init() {
                 }
             }
             crtc_idx = crtc_index;
+            /* 为 DPU6 Writeback-1 分配与主屏 DSI-1 独立的第二条 CRTC (crtc-1) */
+            if (found_wb_conn != 0) {
+                for (int i = 0; i < res->count_crtcs; i++) {
+                    if (res->crtcs[i] == crtc_id) continue;
+                    if (found_wb_possible_crtcs == 0 || (found_wb_possible_crtcs & (1u << i))) {
+                        wb_conn_id = found_wb_conn;
+                        wb_crtc_id = res->crtcs[i];
+                        break;
+                    }
+                }
+            }
             drmModeFreeConnector(chosen);
             drmModeFreeResources(res);
 
@@ -201,7 +235,44 @@ bool DrmDisplay::init() {
             prop_conn_crtc_id   = find_prop(conn_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
             prop_crtc_active    = find_prop(crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE");
             prop_crtc_mode_id   = find_prop(crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID");
-            prop_crtc_out_fence = find_prop(crtc_id, DRM_MODE_OBJECT_CRTC, "OUT_FENCE_PTR");
+            prop_crtc_out_fence   = find_prop(crtc_id, DRM_MODE_OBJECT_CRTC, "OUT_FENCE_PTR");
+            prop_crtc_degamma_lut = find_prop(crtc_id, DRM_MODE_OBJECT_CRTC, "DEGAMMA_LUT");
+            prop_crtc_ctm         = find_prop(crtc_id, DRM_MODE_OBJECT_CRTC, "CTM");
+            prop_crtc_gamma_lut   = find_prop(crtc_id, DRM_MODE_OBJECT_CRTC, "GAMMA_LUT");
+            panel_is_boe_         = elish_qdcm::detect_boe_panel_from_cmdline();
+            if (prop_crtc_degamma_lut && prop_crtc_gamma_lut) {
+                std::vector<elish_qdcm::DrmColorLutEntry> igc(elish_qdcm::kDpuDegammaLutSize);
+                std::vector<elish_qdcm::DrmColorLutEntry> gc(elish_qdcm::kDpuGammaLutSize);
+                elish_qdcm::fill_srgb_degamma_lut(igc.data(), (uint32_t)igc.size());
+                elish_qdcm::fill_srgb_gamma_lut(gc.data(), (uint32_t)gc.size());
+                if (drmModeCreatePropertyBlob(fd, igc.data(),
+                        igc.size() * sizeof(elish_qdcm::DrmColorLutEntry),
+                        &srgb_degamma_blob_id_) != 0) {
+                    srgb_degamma_blob_id_ = 0;
+                }
+                if (drmModeCreatePropertyBlob(fd, gc.data(),
+                        gc.size() * sizeof(elish_qdcm::DrmColorLutEntry),
+                        &srgb_gamma_blob_id_) != 0) {
+                    srgb_gamma_blob_id_ = 0;
+                }
+            }
+            if (prop_crtc_ctm) {
+                char qdcm_prop[PROP_VALUE_MAX] = {};
+                __system_property_get("persist.elish618.qdcm", qdcm_prop);
+                qdcm_disabled_ = (strcmp(qdcm_prop, "off") == 0 || strcmp(qdcm_prop, "0") == 0);
+                if (qdcm_disabled_) {
+                    color_profile_ = elish_qdcm::PanelProfile::NATIVE;
+                } else if (strcmp(qdcm_prop, "srgb") == 0) {
+                    color_profile_ = elish_qdcm::PanelProfile::SRGB;
+                } else if (strcmp(qdcm_prop, "p3") == 0) {
+                    color_profile_ = elish_qdcm::PanelProfile::DISPLAY_P3;
+                } else if (strcmp(qdcm_prop, "d65") == 0) {
+                    color_profile_ = elish_qdcm::PanelProfile::D65_WHITE;
+                } else {
+                    color_profile_ = elish_qdcm::PanelProfile::NATIVE;
+                }
+                rebuild_ctm_blob_unlocked();
+            }
             prop_plane_fb_id    = find_prop(plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID");
             prop_plane_in_fence = find_prop(plane_id, DRM_MODE_OBJECT_PLANE, "IN_FENCE_FD");
             prop_plane_crtc_id  = find_prop(plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID");
@@ -214,11 +285,26 @@ bool DrmDisplay::init() {
             prop_plane_crtc_w   = find_prop(plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W");
             prop_plane_crtc_h   = find_prop(plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
 
-            ALOGI("DRM display ready: %dx%d@%dHz (vsync=%dns) conn=%u crtc=%u plane=%u total_planes=%zu",
-                  width, height, mode.vrefresh, vsync_period_ns, conn_id, crtc_id, plane_id, planes.size());
+            if (wb_conn_id != 0 && wb_crtc_id != 0 && planes.size() >= 2) {
+                prop_wb_conn_crtc_id = find_prop(wb_conn_id, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
+                prop_wb_fb_id        = find_prop(wb_conn_id, DRM_MODE_OBJECT_CONNECTOR, "WRITEBACK_FB_ID");
+                prop_wb_out_fence    = find_prop(wb_conn_id, DRM_MODE_OBJECT_CONNECTOR, "WRITEBACK_OUT_FENCE_PTR");
+                prop_wb_crtc_active  = find_prop(wb_crtc_id, DRM_MODE_OBJECT_CRTC, "ACTIVE");
+                prop_wb_crtc_mode_id = find_prop(wb_crtc_id, DRM_MODE_OBJECT_CRTC, "MODE_ID");
+                wb_supported = (prop_wb_conn_crtc_id && prop_wb_fb_id &&
+                                prop_wb_crtc_active && prop_wb_crtc_mode_id);
+            }
+
+            ALOGI("DRM display ready: %dx%d@%dHz (vsync=%dns) conn=%u crtc=%u plane=%u total_planes=%zu panel=%s ctm=%u igc=%u gc=%u wb=%d(conn=%u crtc=%u)",
+                  width, height, mode.vrefresh, vsync_period_ns, conn_id, crtc_id, plane_id, planes.size(),
+                  panel_is_boe_ ? "boe_35_02_0b" : "csot_42_02_0a",
+                  prop_crtc_ctm, prop_crtc_degamma_lut, prop_crtc_gamma_lut,
+                  wb_supported ? 1 : 0, wb_conn_id, wb_crtc_id);
 
             slots.resize(16);
+            wb_slots.resize(8);
             present_boot_splash_unlocked();
+            start_df_ipc_listener();
             int rfd_ready = open("/dev/elish618_drm_ready", O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
             if (rfd_ready >= 0) close(rfd_ready);
             return true;
@@ -317,6 +403,17 @@ void DrmDisplay::present_boot_splash_unlocked() {
             drmModeAtomicAddProperty(req, crtc_id, prop_crtc_active, 1);
             drmModeAtomicAddProperty(req, crtc_id, prop_crtc_mode_id, mode_blob_id);
         }
+        if (allow_modeset || ctm_dirty_) {
+            if (prop_crtc_degamma_lut) {
+                drmModeAtomicAddProperty(req, crtc_id, prop_crtc_degamma_lut, degamma_lut_blob_id);
+            }
+            if (prop_crtc_ctm && (ctm_blob_id || ctm_dirty_)) {
+                drmModeAtomicAddProperty(req, crtc_id, prop_crtc_ctm, ctm_blob_id);
+            }
+            if (prop_crtc_gamma_lut) {
+                drmModeAtomicAddProperty(req, crtc_id, prop_crtc_gamma_lut, gamma_lut_blob_id);
+            }
+        }
         drmModeAtomicAddProperty(req, plane_id, prop_plane_fb_id, fb_id);
         if (prop_plane_in_fence) {
             drmModeAtomicAddProperty(req, plane_id, prop_plane_in_fence, (uint64_t)(int64_t)-1);
@@ -339,6 +436,7 @@ void DrmDisplay::present_boot_splash_unlocked() {
     // 延迟到 DMA-BUF 分配与 RLE 解码完成后再关闭背光，避免提前黑屏打断 UEFI 第一屏显示。
     int64_t t_mute = monotonic_ns();
     write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", "0");
+    applied_brightness_ = 0;
 
     drmModeCrtcPtr cur_crtc = drmModeGetCrtc(fd, crtc_id);
     bool sw_active = (cur_crtc && cur_crtc->mode_valid);
@@ -383,6 +481,7 @@ void DrmDisplay::present_boot_splash_unlocked() {
     }
     if (r == 0) {
         modeset_done = true;
+        ctm_dirty_ = false;
         active_fb_id = fb_id;
         boot_splash_active_ = true;
         boot_black_skipped_ = 0;
@@ -423,4 +522,199 @@ void DrmDisplay::flush_retired_unlocked() {
             ++it;
         }
     }
+}
+
+void DrmDisplay::start_df_ipc_listener() {
+    df_ipc_thread_ = std::thread([this]() {
+        unlink(ELISH_DF_SOCK_PATH);
+        int sfd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (sfd < 0) {
+            ALOGW("DisplayFeature IPC socket() failed: %s", strerror(errno));
+            return;
+        }
+        struct sockaddr_un addr {};
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, ELISH_DF_SOCK_PATH, sizeof(addr.sun_path) - 1);
+        if (bind(sfd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+            ALOGW("DisplayFeature IPC bind(%s) failed: %s", ELISH_DF_SOCK_PATH, strerror(errno));
+            close(sfd);
+            return;
+        }
+        chmod(ELISH_DF_SOCK_PATH, 0666);
+        ALOGI("DisplayFeature IPC listening on %s", ELISH_DF_SOCK_PATH);
+        for (;;) {
+            ElishDfState st {};
+            ssize_t n = recv(sfd, &st, sizeof(st), 0);
+            if (n != (ssize_t)sizeof(st) || st.magic != ELISH_DF_MAGIC || st.version != ELISH_DF_VERSION) {
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lk(drm_mtx);
+                apply_df_state_unlocked(st);
+                if (powered_on && modeset_done && ctm_dirty_) {
+                    commit_ctm_only_unlocked();
+                }
+            }
+            df_refresh_seq.fetch_add(1);
+        }
+    });
+    df_ipc_thread_.detach();
+}
+
+void DrmDisplay::apply_df_state_unlocked(const ElishDfState& st) {
+    df_state_ = st;
+    has_df_state_ = true;
+    rebuild_ctm_blob_unlocked();
+    ALOGI("DPU6 DSPP updated from DisplayFeature (scheme=%d rgb=%.3f/%.3f/%.3f eye=%d paper=%d sat=%.2f gam=%.2f)",
+          st.scheme, st.rgb_gain[0], st.rgb_gain[1], st.rgb_gain[2],
+          st.eyecare_level, st.paper_mode, st.saturation, st.gamma_exp);
+}
+
+void DrmDisplay::rebuild_ctm_blob_unlocked() {
+    if (fd < 0 || !prop_crtc_ctm) return;
+
+    /* 决定基础色域配置：DisplayFeature 优先（相机原色直通切 sRGB），否则回落 SurfaceFlinger ColorMode */
+    elish_qdcm::PanelProfile effective_profile = color_profile_;
+    float s_curve = 0.0f;
+    float gamma_exp = 1.0f;
+    bool df_has_tuning = false;
+
+    if (has_df_state_ && !qdcm_disabled_) {
+        if (df_state_.camera_bypass) {
+            effective_profile = elish_qdcm::PanelProfile::SRGB;
+        } else {
+            switch (df_state_.scheme) {
+            case ELISH_DF_SCHEME_STANDARD:
+                effective_profile = elish_qdcm::PanelProfile::SRGB;
+                break;
+            case ELISH_DF_SCHEME_P3:
+                effective_profile = elish_qdcm::PanelProfile::DISPLAY_P3;
+                break;
+            case ELISH_DF_SCHEME_D65:
+                effective_profile = elish_qdcm::PanelProfile::D65_WHITE;
+                break;
+            case ELISH_DF_SCHEME_SATURATE:
+                effective_profile = elish_qdcm::PanelProfile::NATIVE;
+                s_curve = kDfSaturateSCurve;
+                break;
+            case ELISH_DF_SCHEME_VIVID:
+            default:
+                effective_profile = elish_qdcm::PanelProfile::NATIVE;
+                break;
+            }
+        }
+        if (df_state_.game_enhance) s_curve = std::max(s_curve, kDfGameSCurve);
+        if (df_state_.saturation > 1.02f) {
+            s_curve = std::max(s_curve,
+                std::clamp((df_state_.saturation - 1.0f) * kDfSatToSCurveK, 0.0f, elish_qdcm::kDsppSCurveMax));
+        }
+        gamma_exp = std::clamp(df_state_.gamma_exp,
+                               elish_qdcm::kExpertGammaMinExp, elish_qdcm::kExpertGammaMaxExp);
+        df_has_tuning =
+            fabsf(df_state_.rgb_gain[0] - 1.0f) > 1e-3f ||
+            fabsf(df_state_.rgb_gain[1] - 1.0f) > 1e-3f ||
+            fabsf(df_state_.rgb_gain[2] - 1.0f) > 1e-3f ||
+            df_state_.eyecare_level > 0 ||
+            df_state_.paper_mode != ELISH_DF_PAPER_OFF ||
+            df_state_.saturation < 0.99f ||
+            fabsf(gamma_exp - 1.0f) > 1e-3f ||
+            s_curve > 1e-3f;
+    }
+
+    const bool need_custom_gc = (fabsf(gamma_exp - 1.0f) > 1e-3f || s_curve > 1e-3f);
+    const bool use_linear_luts =
+        (effective_profile == elish_qdcm::PanelProfile::SRGB ||
+         effective_profile == elish_qdcm::PanelProfile::DISPLAY_P3 ||
+         need_custom_gc) &&
+        srgb_degamma_blob_id_ != 0 && srgb_gamma_blob_id_ != 0;
+
+    if (use_linear_luts) {
+        degamma_lut_blob_id = srgb_degamma_blob_id_;
+        if (need_custom_gc) {
+            std::vector<elish_qdcm::DrmColorLutEntry> gc(elish_qdcm::kDpuGammaLutSize);
+            elish_qdcm::fill_srgb_gamma_lut(gc.data(), (uint32_t)gc.size(), gamma_exp, s_curve);
+            uint32_t new_gc = 0;
+            if (drmModeCreatePropertyBlob(fd, gc.data(),
+                    gc.size() * sizeof(elish_qdcm::DrmColorLutEntry), &new_gc) == 0 && new_gc != 0) {
+                if (custom_gamma_blob_id_) drmModeDestroyPropertyBlob(fd, custom_gamma_blob_id_);
+                custom_gamma_blob_id_ = new_gc;
+                gamma_lut_blob_id = custom_gamma_blob_id_;
+            } else {
+                gamma_lut_blob_id = srgb_gamma_blob_id_;
+            }
+        } else {
+            gamma_lut_blob_id = srgb_gamma_blob_id_;
+        }
+    } else {
+        degamma_lut_blob_id = 0;
+        gamma_lut_blob_id   = 0;
+    }
+
+    /* 原生直通且无任何 Android 或 DisplayFeature 调色时置 0 全硬件旁路 */
+    if (effective_profile == elish_qdcm::PanelProfile::NATIVE && !has_android_ctm_ && !df_has_tuning) {
+        if (ctm_blob_id != 0) {
+            drmModeDestroyPropertyBlob(fd, ctm_blob_id);
+            ctm_blob_id = 0;
+        }
+        ctm_dirty_ = true;
+        return;
+    }
+
+    float panel_m[9] = {};
+    elish_qdcm::get_panel_qdcm_matrix(panel_is_boe_, effective_profile, panel_m);
+    if (has_df_state_ && !qdcm_disabled_ && !df_state_.camera_bypass) {
+        elish_qdcm::apply_df_tuning_to_matrix(panel_m, df_state_.rgb_gain,
+                                              df_state_.eyecare_level,
+                                              df_state_.paper_mode,
+                                              df_state_.saturation);
+    }
+
+    elish_qdcm::DrmColorCtmBlob blob {};
+    if (!elish_qdcm::compose_dpu_ctm(panel_m, has_android_ctm_ ? android_ctm16_ : nullptr, &blob)) {
+        elish_qdcm::compose_dpu_ctm(panel_m, nullptr, &blob);
+    }
+    uint32_t new_blob = 0;
+    if (drmModeCreatePropertyBlob(fd, &blob, sizeof(blob), &new_blob) == 0 && new_blob != 0) {
+        if (ctm_blob_id) {
+            drmModeDestroyPropertyBlob(fd, ctm_blob_id);
+        }
+        ctm_blob_id = new_blob;
+        ctm_dirty_ = true;
+    }
+}
+
+void DrmDisplay::set_color_profile_unlocked(elish_qdcm::PanelProfile profile) {
+    if (qdcm_disabled_) profile = elish_qdcm::PanelProfile::NATIVE;
+    if (color_profile_ == profile) return;
+    color_profile_ = profile;
+    rebuild_ctm_blob_unlocked();
+    ALOGI("DPU1 QDCM color profile switched -> %d (panel=%s blob=%u)",
+          (int)profile, panel_is_boe_ ? "boe" : "csot", ctm_blob_id);
+}
+
+bool DrmDisplay::set_android_color_transform_unlocked(const float* m16, bool is_identity) {
+    if (!prop_crtc_ctm || !m16) return false;
+    if (is_identity) {
+        if (has_android_ctm_) {
+            has_android_ctm_ = false;
+            rebuild_ctm_blob_unlocked();
+        }
+        return true;
+    }
+    float panel_m[9] = {};
+    elish_qdcm::get_panel_qdcm_matrix(panel_is_boe_, color_profile_, panel_m);
+    elish_qdcm::DrmColorCtmBlob test_blob {};
+    if (!elish_qdcm::compose_dpu_ctm(panel_m, m16, &test_blob)) {
+        /* 含负系数或平移（例如反色），硬件矩阵置回纯面板校色并让上层回退 CLIENT_ONLY */
+        if (has_android_ctm_) {
+            has_android_ctm_ = false;
+            rebuild_ctm_blob_unlocked();
+        }
+        return false;
+    }
+    bool changed = !has_android_ctm_ || memcmp(android_ctm16_, m16, sizeof(android_ctm16_)) != 0;
+    memcpy(android_ctm16_, m16, sizeof(android_ctm16_));
+    has_android_ctm_ = true;
+    if (changed) rebuild_ctm_blob_unlocked();
+    return true;
 }

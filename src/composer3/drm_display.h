@@ -43,6 +43,8 @@
 #include <aidl/android/hardware/graphics/composer3/IComposerCallback.h>
 
 #include "graphics/elish618_gralloc.h"
+#include "elish_df_ipc.h"
+#include "qdcm_elish.h"
 
 #define LOG_TAG "elish618_composer3"
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
@@ -54,6 +56,7 @@ namespace gcomm = aidl::android::hardware::graphics::common;
 namespace acomm = aidl::android::hardware::common;
 
 static constexpr int64_t kPrimaryDisplayId = 0;
+static constexpr int64_t kVirtualDisplayId = 1;
 static constexpr int32_t kDefaultConfigId  = 0;
 
 inline int64_t monotonic_ns() {
@@ -130,6 +133,12 @@ struct DrmPlaneInfo {
     uint64_t blend_coverage = 1;
 };
 
+enum DrmLayerBlendMode : uint32_t {
+    DRM_LAYER_BLEND_PREMULTI = 0,
+    DRM_LAYER_BLEND_COVERAGE = 1,
+    DRM_LAYER_BLEND_NONE     = 2,
+};
+
 // 经 Composer3 验证通过、准备提交给 DPU 的单个硬件平面图层。
 struct DrmPlaneLayer {
     uint32_t fb_id = 0;
@@ -144,8 +153,8 @@ struct DrmPlaneLayer {
     uint32_t crtc_h = 0;
     uint32_t zpos = 0;
     uint16_t alpha = 0xffff;
-    uint32_t blend_mode = 2; // 0=premulti, 1=coverage, 2=none
-    uint64_t rotation = 1;   // DRM_MODE_ROTATE_0
+    uint32_t blend_mode = DRM_LAYER_BLEND_NONE;
+    uint64_t rotation = DRM_MODE_ROTATE_0;
     bool     needs_vig = false;
 };
 
@@ -163,6 +172,44 @@ public:
     uint32_t prop_crtc_active = 0;
     uint32_t prop_crtc_mode_id = 0;
     uint32_t prop_crtc_out_fence = 0;
+    uint32_t prop_crtc_degamma_lut = 0;
+    uint32_t prop_crtc_ctm = 0;
+    uint32_t prop_crtc_gamma_lut = 0;
+    uint32_t degamma_lut_blob_id = 0;
+    uint32_t ctm_blob_id = 0;
+    uint32_t gamma_lut_blob_id = 0;
+    uint32_t srgb_degamma_blob_id_ = 0;
+    uint32_t srgb_gamma_blob_id_ = 0;
+    uint32_t custom_gamma_blob_id_ = 0;
+    bool panel_is_boe_ = false;
+    bool qdcm_disabled_ = false;
+    bool ctm_dirty_ = false;
+    bool has_android_ctm_ = false;
+    bool has_df_state_ = false;
+    ElishDfState df_state_ {};
+    elish_qdcm::PanelProfile color_profile_ = elish_qdcm::PanelProfile::NATIVE;
+    float android_ctm16_[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+
+    // 主线 DPU6 Writeback 硬件虚拟屏通道 (connector Writeback-1 + crtc-1 + 末位专属平面)
+    bool     wb_supported = false;
+    bool     wb_active = false;
+    bool     wb_modeset_done = false;
+    uint32_t wb_conn_id = 0;
+    uint32_t wb_crtc_id = 0;
+    uint32_t wb_mode_blob_id = 0;
+    int32_t  wb_width = 0;
+    int32_t  wb_height = 0;
+    uint32_t prop_wb_conn_crtc_id = 0;
+    uint32_t prop_wb_fb_id = 0;
+    uint32_t prop_wb_out_fence = 0;
+    uint32_t prop_wb_crtc_active = 0;
+    uint32_t prop_wb_crtc_mode_id = 0;
+    int      wb_prev_out_fence = -1;
+    std::vector<DrmFb> wb_slots;
+    DrmFb    wb_out_fb {};
+
+    std::atomic<uint64_t> df_refresh_seq { 0 };
+    std::thread df_ipc_thread_;
     uint32_t prop_plane_fb_id = 0;
     uint32_t prop_plane_in_fence = 0;
     uint32_t prop_plane_crtc_id = 0;
@@ -190,6 +237,7 @@ public:
     uint32_t boot_black_skipped_ = 0;
 
     int last_brightness_ = 1350;
+    int applied_brightness_ = -1;
     std::mutex drm_mtx;
 
     std::vector<DrmFb> slots;
@@ -207,6 +255,19 @@ public:
     uint32_t find_prop_enum(uint32_t obj_id, uint32_t obj_type, const char* name,
                             const char* enum_name, uint64_t* out_val);
     bool init();
+    void start_df_ipc_listener();
+    void apply_df_state_unlocked(const ElishDfState& st);
+    void rebuild_ctm_blob_unlocked();
+    void set_color_profile_unlocked(elish_qdcm::PanelProfile profile);
+    bool set_android_color_transform_unlocked(const float* m16, bool is_identity);
+    size_t primary_plane_limit_unlocked() const {
+        return (wb_active && planes.size() > 1) ? (planes.size() - 1) : planes.size();
+    }
+    bool setup_writeback_unlocked(int32_t w, int32_t h);
+    void teardown_writeback_unlocked();
+    int present_writeback_unlocked(const DrmFb& src_fb, int src_fence,
+                                   const DrmFb& dst_fb, int dst_fence);
+    void commit_ctm_only_unlocked();
     void present_boot_splash_unlocked();
     void destroy_fb_unlocked(DrmFb& fb);
     void flush_retired_unlocked();

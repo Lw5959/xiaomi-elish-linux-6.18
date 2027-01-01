@@ -14,7 +14,7 @@ Subject: [PATCH] elish: expose measured suspend durations and wake IRQ to Androi
   */
  static int enter_state(suspend_state_t state)
  {
-+	ktime_t start, sleep_offset;
++	ktime_t start = 0, sleep_offset = 0;
  	int error;
  
  	trace_suspend_resume(TPS("suspend_enter"), state, true);

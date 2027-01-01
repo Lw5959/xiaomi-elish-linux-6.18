@@ -38,7 +38,6 @@ vendor.tftp_server
 vendor.mdm_helper
 vendor.mdm_launcher
 display-color-hal-1-0
-vendor.displayfeature-hal-1-0
 displayfeature
 qdcmss
 dc_cal
@@ -88,7 +87,6 @@ sla-service-hal-1-0
 slad
 qccvndhalservice
 vendor.qcc-trd
-millet_monitor
 toucheventcheck
 vendor.antdtx
 vendor.vsimservice
@@ -99,3 +97,17 @@ iop
 perfetto_persistent_sysui_tracing_for_bugreport
 perfetto_persistent_sysui_tracing_for_bugreport_mtbf
 vendor.perfservice
+# 以下 4.19 遗留服务已由主线 6.18 原生服务取代，或仅依赖已移除的 4.19 专有节点/蜂窝调制解调器：
+vendor.boot-hal-1-1
+android.thermal-hal
+vendor.limits-hal
+vendor.power
+vendor.memtrack-hal-1-0
+vendor.port-bridge
+vendor.ss_ramdump
+vendor.servicetracker-1-2
+qccsyshal@1.2-service
+mimd-service
+mioob-hal-1-0
+cit_vendorhal_service
+charge_logger

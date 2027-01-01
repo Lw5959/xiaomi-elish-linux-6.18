@@ -1,0 +1,105 @@
+From: elish-6.18 <elish@release>
+Subject: [PATCH] ack-gki: fix dispcc genpd_sync_state clock hold, permissive selinux, and qseecom dcache coherency
+
+1. drivers/clk/clk.c: 6.18 genpd sets dev->driver->sync_state = genpd_sync_state on
+   QCOM GDSC clock controllers, causing ACK clk_core_hold_state() to permanently hold
+   boot-enabled dispcc-sm8250 and DSI0 PLL clocks (black screen / vblank timeout).
+   Narrow clock hold checks to drivers explicitly using clk_sync_state.
+2. security/selinux/selinuxfs.c: honor androidboot.selinux=permissive on xiaomi,elish
+   so userspace init does not force enforcing=1 before Magisk-free boot completes.
+3. drivers/firmware/qcom/qcom_scm.c: ACK gki_defconfig enables
+   CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y, leaving zero-filled cache lines in L2/L3 across
+   CMA allocations while arch_dma_prep_coherent() only cleans without invalidating.
+   Invalidate the linear-map alias after writing the TA image via uncached DMA memory
+   so SM8250 QSEE (cacheable EL3/S-EL1 reads) verifies fpcenu/gfenu hashes cleanly.
+
+--- a/drivers/clk/clk.c	2027-01-01 02:41:21.454265011 +0000
++++ b/drivers/clk/clk.c	2027-01-01 03:29:03.780941627 +0000
+@@ -1444,6 +1444,14 @@
+ 	clk_core_unprepare_lock(core);
+ }
+ 
++void clk_sync_state(struct device *dev);
++
++/* 仅在驱动显式注册 clk_sync_state 时才保持开机时钟，避免与 genpd_sync_state 混淆导致 DISPCC/DSI PLL 时钟引用泄漏 */
++static bool clk_dev_has_clk_sync_state(struct device *dev)
++{
++	return dev && dev->driver && dev->driver->sync_state == clk_sync_state;
++}
++
+ static void __init clk_unprepare_unused_subtree(struct clk_core *core)
+ {
+ 	struct clk_core *child;
+@@ -1453,7 +1461,7 @@
+ 	hlist_for_each_entry(child, &core->children, child_node)
+ 		clk_unprepare_unused_subtree(child);
+ 
+-	if (dev_has_sync_state(core->dev) &&
++	if (clk_dev_has_clk_sync_state(core->dev) &&
+ 	    !(core->flags & CLK_DONT_HOLD_STATE))
+ 		return;
+ 
+@@ -1483,7 +1491,7 @@
+ 	hlist_for_each_entry(child, &core->children, child_node)
+ 		clk_disable_unused_subtree(child);
+ 
+-	if (dev_has_sync_state(core->dev) &&
++	if (clk_dev_has_clk_sync_state(core->dev) &&
+ 	    !(core->flags & CLK_DONT_HOLD_STATE))
+ 		return;
+ 
+@@ -2109,7 +2117,7 @@
+ 	if (core->need_sync || !core->boot_enabled)
+ 		return;
+ 
+-	if (core->orphan || !dev_has_sync_state(core->dev))
++	if (core->orphan || !clk_dev_has_clk_sync_state(core->dev))
+ 		return;
+ 
+ 	if (core->flags & CLK_DONT_HOLD_STATE)
+--- a/security/selinux/selinuxfs.c	2027-01-01 02:41:24.513265012 +0000
++++ b/security/selinux/selinuxfs.c	2027-01-01 03:15:05.513438836 +0000
+@@ -23,6 +23,7 @@
+ #include <linux/mutex.h>
+ #include <linux/namei.h>
+ #include <linux/init.h>
++#include <linux/of.h>
+ #include <linux/string.h>
+ #include <linux/security.h>
+ #include <linux/major.h>
+@@ -158,6 +159,9 @@
+ 		goto out;
+ 
+ 	new_value = !!scan_value;
++	if (new_value && of_machine_is_compatible("xiaomi,elish") &&
++	    strstr(saved_command_line, "androidboot.selinux=permissive"))
++		new_value = false;
+ 
+ 	old_value = enforcing_enabled();
+ 	if (new_value != old_value) {
+--- a/drivers/firmware/qcom/qcom_scm.c	2026-12-31 11:54:50.151733208 +0000
++++ b/drivers/firmware/qcom/qcom_scm.c	2027-01-01 04:01:18.496755214 +0000
+@@ -6,6 +6,9 @@
+ #include <crypto/sha2.h>
+ #include <linux/xarray.h>
+ #include <linux/arm-smccc.h>
++#ifdef CONFIG_ARM64
++#include <asm/cacheflush.h>
++#endif
+ #include <linux/bitfield.h>
+ #include <linux/bits.h>
+ #include <linux/cleanup.h>
+@@ -2109,6 +2112,13 @@
+ 		desc.args[1] = len;
+ 		desc.args[2] = dma;
+ 		dma_wmb();
++#ifdef CONFIG_ARM64
++		/* GKI 开启 CONFIG_INIT_ON_ALLOC_DEFAULT_ON 后，cma_alloc 会通过可缓存线性映射
++		 * 将缓冲区清零并把全零缓存行留在共享 L2/L3，而 arch_dma_prep_coherent 仅做
++		 * clean 不做 invalidate。此处先失效线性映射别名，避免 TrustZone 可缓存读取时命中旧零值。 */
++		dcache_inval_poc((unsigned long)phys_to_virt(dma),
++				 (unsigned long)phys_to_virt(dma) + PAGE_ALIGN(len));
++#endif
+ 		ret = elish_app_lifecycle(&desc, &elish_app_ids[app]);
+ 	}
+ 	if (!ret)

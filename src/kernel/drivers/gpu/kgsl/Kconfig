@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# gta4lwifi: replaces the Kconfig of qualcomm-linux/kgsl. The other
+# QCOM_KGSL_* options come from its config/gki_k2c.conf (upstream mode); if
+# they were Kconfig symbols too, autoconf.h would override that file.
+config QCOM_KGSL
+	bool "Qualcomm KGSL driver for Adreno GPUs"
+	depends on ARCH_QCOM && ARM_SMMU
+	depends on NVMEM_QCOM_QFPROM
+	select QCOM_MDT_LOADER
+	select INTERVAL_TREE
+	select TRACE_GPU_MEM
+	select SYNC_FILE
+	select PM_DEVFREQ
+	select DEVFREQ_GOV_SIMPLE_ONDEMAND
+	help
+	  /dev/kgsl-3d0 for the proprietary Adreno userspace. Off at boot unless
+	  msm_kgsl.enable=1 is on the command line, because drm/msm drives the
+	  same GPU; msm.skip_gpu=1 makes drm/msm leave the GPU alone.

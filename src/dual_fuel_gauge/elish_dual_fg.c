@@ -197,6 +197,30 @@ static int battery_get(struct power_supply *psy, enum power_supply_property prop
 	return 0;
 }
 
+static ssize_t soh_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	int full_a, full_b, design_a, design_b;
+	u64 full_sum, design_sum;
+	int soh;
+
+	if (read_cells(POWER_SUPPLY_PROP_CHARGE_FULL, &full_a, &full_b) ||
+	    read_cells(POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN, &design_a, &design_b))
+		return -ENODATA;
+	full_sum = (u64)max(full_a, 0) + (u64)max(full_b, 0);
+	design_sum = (u64)max(design_a, 0) + (u64)max(design_b, 0);
+	if (!design_sum)
+		return -ENODATA;
+	soh = (int)div64_u64(full_sum * 100ULL + design_sum / 2, design_sum);
+	return sysfs_emit(buf, "%d\n", clamp(soh, 1, 100));
+}
+static DEVICE_ATTR_RO(soh);
+
+static struct attribute *elish_battery_attrs[] = {
+	&dev_attr_soh.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(elish_battery);
+
 static const struct power_supply_desc battery_desc = {
 	.name = "battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
@@ -207,6 +231,9 @@ static const struct power_supply_desc battery_desc = {
 
 static int __init elish_fg_init(void)
 {
+	struct power_supply_config cfg = {
+		.attr_grp = elish_battery_groups,
+	};
 	int ret;
 
 	if (!of_machine_is_compatible("xiaomi,elish"))
@@ -220,7 +247,7 @@ static int __init elish_fg_init(void)
 	/* 电量计编号取决于探测顺序。原厂主电芯接在 QUP SE13。 */
 	if (to_i2c_client(slave->dev.parent)->adapter->nr == 13)
 		swap(master, slave);
-	battery = power_supply_register(master->dev.parent, &battery_desc, NULL);
+	battery = power_supply_register(master->dev.parent, &battery_desc, &cfg);
 	if (IS_ERR(battery)) {
 		ret = PTR_ERR(battery);
 		goto put_cells;

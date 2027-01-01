@@ -190,12 +190,27 @@ struct ElishCameraDevice {
     bool cam_torch_on = false;
     int af_step_idx = 0;
     int af_settle = 0;
+    int af_post_settle = 0;
+    int af_blur_streak = 0;
+    bool af_local_only = false;
     int32_t af_fine_center = 340;
     double af_best_score = -1.0;
     int32_t af_best_dac = 340;
     double af_ref_sharpness = 0.0;
     double af_ref_luma = 0.0;
     uint32_t af_last_scan_frame = 0;
+    uint64_t af_vcm_busy_until_ns = 0; /* DW9714 硬件 LSC 斜坡预计完成时间戳，防止在 BUSY 期间写入被芯片忽略 */
+    uint64_t af_move_done_ns = 0;      /* 本步 VCM 硬件到位时间戳，用于过滤移动前已入队的 V4L2 旧帧 */
+    int af_wait_frames = 0;            /* 当前对焦步已等待帧数 */
+    double af_fine_scores[5] = {}; /* 精扫 5 点清晰度曲线，供抛物线亚步插值 */
+    int32_t af_fine_dacs[5] = {};
+
+    /* 当前点按对焦区域（预览 2104x1560 像素坐标）；无效时回退中心 36%x36% */
+    bool af_roi_valid = false;
+    uint32_t af_roi_x0 = 0;
+    uint32_t af_roi_y0 = 0;
+    uint32_t af_roi_x1 = 0;
+    uint32_t af_roi_y1 = 0;
 
     /* GPU ISP 阶段 2 并行计算出的中心区域清晰度与均值亮度，免 CPU 整帧回读 */
     bool gpu_af_valid = false;
@@ -242,7 +257,8 @@ bool gpu_isp_process_frame(ElishCameraDevice *dev,
 
 /* soft_isp.cpp & isp_enhance.cpp */
 const uint8_t *get_isp_gamma_lut();
-void init_sensor_ae_controls(int sensor_fd, IspState &isp);
+void init_sensor_ae_controls(int cam_id, int sensor_fd, IspState &isp);
+void save_cached_3a(int cam_id, const IspState &isp);
 void unpack_and_isp_bayer10p(const uint8_t *raw, uint32_t raw_stride,
                              uint32_t raw_w, uint32_t raw_h, bool is_bggr,
                              IspState &isp, std::vector<uint8_t> &rgb_out,
@@ -259,7 +275,8 @@ bool poll_and_isp_frame(ElishCameraDevice *dev, bool need_fullres_still,
 double measure_center_sharpness(const std::vector<uint8_t> &rgb, uint32_t w, uint32_t h,
                                 double *out_mean_luma = nullptr);
 void update_contrast_af(ElishCameraDevice *dev, const camera_metadata_t *res_meta,
-                        bool got_hw_frame, const std::vector<uint8_t> &rgb_frame,
+                        bool got_hw_frame, uint64_t frame_ts_ns,
+                        const std::vector<uint8_t> &rgb_frame,
                         uint32_t rgb_w, uint32_t rgb_h,
                         uint8_t &af_state, uint8_t &lens_state);
 void scale_rgb_to_nv12(const uint8_t *src_rgb, uint32_t src_w, uint32_t src_h,

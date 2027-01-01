@@ -1,0 +1,42 @@
+From: elish-6.18.32 <elish@local>
+Subject: [PATCH] drm/msm/dpu1: fix transposed CTM matrix mapping in _dpu_crtc_get_pcc_coeff
+
+DPU1 DSPP PCC registers map offsets 0x10/0x1C/0x28 to the RED output channel
+(r.r, r.g, r.b), 0x14/0x20/0x2C to GREEN (g.r, g.g, g.b), and 0x18/0x24/0x30
+to BLUE (b.r, b.g, b.b).
+
+_dpu_crtc_get_pcc_coeff() previously wrote row-major DRM CTM matrix[1]/[2]
+into cfg->g.r/cfg->b.r instead of cfg->r.g/cfg->r.b, transposing the 3x3
+color matrix on any non-diagonal CTM (turning calibrated sRGB white heavily
+green on SM8250 DPU6). Map each DRM CTM row to the corresponding output
+channel struct (r, g, b).
+
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -800,15 +800,15 @@ static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
+ 		return;
+ 
+ 	cfg->r.r = CONVERT_S3_15(ctm->matrix[0]);
+-	cfg->g.r = CONVERT_S3_15(ctm->matrix[1]);
+-	cfg->b.r = CONVERT_S3_15(ctm->matrix[2]);
++	cfg->r.g = CONVERT_S3_15(ctm->matrix[1]);
++	cfg->r.b = CONVERT_S3_15(ctm->matrix[2]);
+ 
+-	cfg->r.g = CONVERT_S3_15(ctm->matrix[3]);
++	cfg->g.r = CONVERT_S3_15(ctm->matrix[3]);
+ 	cfg->g.g = CONVERT_S3_15(ctm->matrix[4]);
+-	cfg->b.g = CONVERT_S3_15(ctm->matrix[5]);
++	cfg->g.b = CONVERT_S3_15(ctm->matrix[5]);
+ 
+-	cfg->r.b = CONVERT_S3_15(ctm->matrix[6]);
+-	cfg->g.b = CONVERT_S3_15(ctm->matrix[7]);
++	cfg->b.r = CONVERT_S3_15(ctm->matrix[6]);
++	cfg->b.g = CONVERT_S3_15(ctm->matrix[7]);
+ 	cfg->b.b = CONVERT_S3_15(ctm->matrix[8]);
+ }
+ 

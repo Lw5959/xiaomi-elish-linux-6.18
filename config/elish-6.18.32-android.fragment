@@ -576,6 +576,22 @@ CONFIG_REGULATOR_QCOM_PM8008=y
 CONFIG_SM_CAMCC_8250=y
 CONFIG_I2C_QCOM_CCI=y
 CONFIG_VIDEO_QCOM_CAMSS=y
+CONFIG_VIDEO_QCOM_CAMSS_HARD_ISP=m
 CONFIG_VIDEO_OV13B10=y
 CONFIG_VIDEO_OV8856=y
+CONFIG_VIDEO_HI556=y
 CONFIG_VIDEO_DW9714=y
+
+# KGSL：给原厂 Adreno 用户态提供 /dev/kgsl-3d0（与 drm/msm 二选一，启动参数 msm.skip_gpu=1 msm_kgsl.enable=1）
+CONFIG_QCOM_KGSL=y
+CONFIG_QCOM_MDT_LOADER=y
+CONFIG_QCOM_SCM=y
+CONFIG_PM_DEVFREQ=y
+CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND=y
+CONFIG_TRACE_GPU_MEM=y
+
+# 小米 millet netlink 调度（/proc/millet，NETLINK_MILLET=31，配套 HyperOS 4 millet_monitor 用户态）
+CONFIG_MILLET=y
+
+# 内核 panic 后 5 秒自动重启（配合 0069 qcom-pon 预置 bootloader cookie，避免异常停机黑屏卡死并保留 pstore）
+CONFIG_PANIC_TIMEOUT=5

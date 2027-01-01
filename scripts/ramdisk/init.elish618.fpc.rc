@@ -2,8 +2,12 @@
 on early-fs
     # 仅原厂认证链声明兼容档案。更换凭据提供方、加密或分区布局时必须更新档案。
     setprop ro.elish618.data_profile k81a-qti-f2fs-a1
-    setprop ro.elish618.generation 6
+    setprop ro.elish618.generation 7
     insmod /debug_ramdisk/elish_qseecom.ko
+    # 等待 ueventd 建立 /dev/qseecom 并对齐属主，避免 qseecomd 抢跑导致 RPMB(8192)/SSD(12288) 监听注册失败
+    wait /dev/qseecom 2
+    chown system drmrpc /dev/qseecom
+    chmod 0660 /dev/qseecom
     # 只提供 libion。把整个 ramdisk 加到搜索路径会覆盖 VNDK 30 的 libcutils。
     mkdir /dev/elish618_ov/fpc 0755 root root
     copy /debug_ramdisk/libion.so /dev/elish618_ov/fpc/libion.so

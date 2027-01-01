@@ -1,10 +1,14 @@
 # 小米平板 5 Pro Wi-Fi · elish
 
-[English](README.en.md) · [v4 目标](GOAL.md) · [验收清单](TODO.md) · [硬件与截图](docs/HARDWARE.md) · [构建与刷写](docs/BUILD.md) · [线刷说明](docs/RELEASE.md)
+[English](README.en.md) · [刷机教程](docs/FLASHING.md) · [发行说明](docs/RELEASE.md) · [v4 目标](GOAL.md) · [验收清单](TODO.md) · [硬件与截图](docs/HARDWARE.md) · [构建与刷写](docs/BUILD.md)
 
-本项目将 Linux 6.18.32 和澎湃 OS 4（Android 17，`OS4.0.6.0.XPYCNXM`）适配到小米平板 5 Pro Wi-Fi。**v6 正式版（`elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v6`）** 不要求选择硬件厂商：同一份 `vendor_boot.img` 由内核按 ABL 面板名自动匹配 CSOT / BOE 与对应触控固件，原厂指纹服务独立识别 FPC / Goodix。
+本项目将 Linux 6.18.32（AOSP ACK `android17-6.18` GKI）和澎湃 OS 4（Android 17，`OS4.0.6.0.XPYCNXM`）适配到小米平板 5 Pro Wi-Fi。**v7 正式版（`elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v7`）** 不要求选择硬件厂商：同一份 `vendor_boot.img` 由内核按 ABL 面板名自动匹配 CSOT / BOE 与对应触控固件，原厂指纹服务独立识别 FPC / Goodix。
 
-## 当前状态（v6 Release）
+## 当前状态（v7 Release）
+
+- **AOSP `android17-6.18` 官方 GKI + 原生 KernelSU v3.3.2 LKM + 纯净免 Root**：内核升级至 `6.18.32-android17-6-elish+` 并完整对齐官方 KMI ABI，直接兼容未修改的官方 `android17-6.18_kernelsu.ko`（`242/242` 符号 0 警告，`tainted=12288`）；`boot_noroot.img` 采用完全去 Magisk 的 `elish618_bootinit` + `elish618_resetprop` 纯净启动链，支持官方 KernelSU Manager / Magisk 原生修补；同时提供官方 `ksud` 原生修补的 `boot_ksu.img` 与 Magisk `boot.img`，支持同源 v3/v4/v5/v6 `--keep-data` 保数据升级至 v7。
+- **浏览器与全系统 120 Hz 深度流畅度优化**：`elish618_power`（`SCHED_FIFO`）亮屏将 `top-app` 隔离至 `4-7` 中大核（息屏/省电自动切回 `0-7`），`foreground` 千余后台服务基线归 `0` 并将 `com.android.systemui` 与 `elish618_allocator`（`NI=-8`）放入 `display`/`display-performance`，`schedutil/rate_limit_us=2000` 消除 4,287 Hz 调频抖动，拆分高频 IRQ、优化 VM 水位并改为零 fork 守护。全新开机实测：小米浏览器首页 `87.3 → 110.9 FPS`（>25 ms 卡顿 `-84%`）、真实网页 `102.7–116.3 FPS`、B 站重网页渲染线程小核误落率 `0.0%`（`DrawFrames` 峰值 `-73%`）、控制中心实时模糊 `114.8–117.0 FPS`（`janky(legacy)` `4.10%`、`deq>2ms=0`）、桌面 `113.6 FPS`、应用商店 `114.6 FPS`、`SuperTuxKart` 实景赛道 `119.9 FPS`。
+- **相机点击对焦虚焦根治、Venus 硬编解码与 4.19 残留清理**：根治 `DW9714/CN3927` 硬件 LSC 阻尼期静默丢写导致的对焦后涣散，并优化 GPU ISP Pass 2 双边降噪至 13-tap `exp2()`（13MP 拍照 `386 ms`、8MP 前置 `246 ms`、1080p30 HEVC + AAC 录像及连续切镜零花屏）；`elish618_codec2` 补齐 Venus V4L2 硬件编码（AVC/HEVC，8/8 硬编解码器在线）；接入原生 `elish618_power` / `elish618_memtrack` / `elish618_wifi` / `displayfeature.default.so` + DPU1 PCC 转置修复（`0076`）与小米 `millet` 内核钩子（`0078`/`0079`）。
 
 - **Adreno 650 GPU（Mesa 26.3.3 64/32 位 Turnip）、UBWC 3.0 硬件压缩与全局 120 Hz**：自源码零警告构建 64/32 位 Mesa 26.3.3 `Turnip`（Vulkan 1.3.363），恢复上游 A650 `GMEM_BASE=0`、关闭 `has_vm_bind`/`has_set_iova` 并修复 `tu_image.cc` 对 `MUTABLE_FORMAT` + UBWC 的 `TILE6_3` 布局冲突；在 `elish618_allocator` 与 `elish618_composer3`（`drmModeAddFB2WithModifiers`）全系统启用高通 **UBWC 3.0（`0x500000000000001`）** 硬件压缩直出并将 `earlyGl.sf.duration` 收敛至 `7.5 ms`，同时赋予 `/dev/dri/renderD128` `gpu_device` 标签。实测上滑回桌面 RenderEngine 耗时从 `7.416 ms` 降至 **`2.924 ms`（-60.6%，97.0% 稳 120 FPS）**，控制中心二次下拉 `0` 丢帧，3D 游戏 `SuperTuxKart 1.5` 实景赛道 **120.0 FPS**、《水果忍者》`0.23%` 掉帧，相机叠 3 次控制中心压测 `0` `VK_ERROR_DEVICE_LOST` / `0` 新 tombstone；配合 `THP=madvise`、`swappiness=10` 与 `0070` F2FS checkpoint 优化。
 - **Adreno 650 Vulkan Compute GPU ISP、硬件视频解码与杜比音效**：相机 HAL 接入 3 阶段 GLSL 450 Vulkan Compute GPU ISP（RAW10 解包、5×5 Malvar-He-Cutler 去马赛克、白平衡后高光去饱和、增益自适应双边降噪、50 Hz 防频闪 10 ms 量化 AE 与柔和分步 VCM AF），实测 4208×3120 预览 **`17.7–24.9 ms`**（30 fps）、13MP 拍照 **`418.75 ms`**；原生 AIDL V2 `elish618_codec2` 接入主线 Venus V4L2（4K HEVC / 1080p60 H.264 零拷贝硬解通过）；恢复原厂 `dms@2.0` 与 `libhwdap.so`，「音质音效」与「小米音效 ↔ 杜比全景声」/10 段均衡器调节实时生效。

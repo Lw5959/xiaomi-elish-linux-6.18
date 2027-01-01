@@ -1,0 +1,13 @@
+# 小米平板 5 Pro (elish) KernelSU v3.3.2 官方原版完整 LKM 模式配置片段
+# 与 Google GKI 一致：保留 CONFIG_MODULE_SIG=y 给普通内核模块签名，但不开启强制拒载，
+# 允许官方 ksuinit 在 PID 1 经 /proc/kallsyms 重定位后加载本机编译的 kernelsu.ko，
+# 使 Magisk / 无 Root / KernelSU LKM 三套启动镜像共享同一份内核 Image。
+CONFIG_KPROBES=y
+CONFIG_KRETPROBES=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_FTRACE=y
+CONFIG_FTRACE_SYSCALLS=y
+CONFIG_HEADERS_INSTALL=y
+CONFIG_KALLSYMS=y
+CONFIG_KALLSYMS_ALL=y
+# CONFIG_MODULE_SIG_FORCE is not set

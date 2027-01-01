@@ -1,0 +1,15 @@
+--- a/drivers/misc/Kconfig	2026-05-17 23:15:37
++++ b/drivers/misc/Kconfig	2027-01-01 00:07:33
+@@ -662,3 +662,5 @@
+ source "drivers/misc/amd-sbi/Kconfig"
+ source "drivers/misc/rp1/Kconfig"
+ endmenu
++
++source "drivers/misc/millet/Kconfig"
+--- a/drivers/misc/Makefile	2026-05-17 23:15:37
++++ b/drivers/misc/Makefile	2027-01-01 00:07:33
+@@ -75,3 +75,4 @@
+ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
++obj-$(CONFIG_MILLET)		+= millet/

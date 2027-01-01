@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,camcc-sm8250.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+
+#include "../../../arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-camera-depth.dtsi"

@@ -85,17 +85,21 @@ static int ktz8866_backlight_update_status(struct backlight_device *backlight_de
 	struct ktz8866 *ktz = bl_get_data(backlight_dev);
 	unsigned int brightness = backlight_get_brightness(backlight_dev);
 
-	if (!ktz->led_on && brightness > 0) {
-		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, BL_EN_BIT);
-		ktz->led_on = true;
-	} else if (brightness == 0) {
+	if (brightness == 0) {
 		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, 0);
 		ktz->led_on = false;
+		ktz8866_write(ktz, BL_BRT_LSB, 0);
+		ktz8866_write(ktz, BL_BRT_MSB, 0);
+		return 0;
 	}
 
-	/* Set brightness */
+	/* 先写入目标亮度再开启 BL_EN_BIT，避免唤醒首帧短暂按旧亮度值闪亮 */
 	ktz8866_write(ktz, BL_BRT_LSB, brightness & 0x7);
 	ktz8866_write(ktz, BL_BRT_MSB, (brightness >> 3) & 0xFF);
+	if (!ktz->led_on) {
+		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, BL_EN_BIT);
+		ktz->led_on = true;
+	}
 
 	return 0;
 }

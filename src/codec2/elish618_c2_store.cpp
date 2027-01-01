@@ -1,6 +1,8 @@
 #include "elish618_c2_codecs.h"
+#include "elish618_c2_enc_intf.h"
 #include "elish618_c2_intf.h"
 #include "elish618_c2_v4l2_dec.h"
+#include "elish618_c2_v4l2_enc.h"
 
 #include <C2Component.h>
 #include <C2PlatformSupport.h>
@@ -52,10 +54,17 @@ public:
     ElishV4L2ComponentStore()
         : mReflector(std::make_shared<C2ReflectorHelper>()),
           mPlatformStore(android::GetCodec2PlatformComponentStore()) {
-        // 预先注册嵌套颜色/HDR 结构体描述符与全部 5 个解码器的参数描述符，消除 CCodec describe 告警
-        mReflector->addStructDescriptors<C2ColorXyStruct, C2MasteringDisplayColorVolumeStruct>();
+        // 预先注册嵌套结构体描述符与全部解码器/编码器的参数描述符，消除 CCodec describe 告警
+        mReflector->addStructDescriptors<
+                C2ColorXyStruct,
+                C2MasteringDisplayColorVolumeStruct,
+                C2GopLayerStruct,
+                C2IntraRefreshStruct>();
         for (const auto& d : getSupportedDecoders()) {
             (void)std::make_shared<ElishV4L2Intf>(d, mReflector);
+        }
+        for (const auto& e : getSupportedEncoders()) {
+            (void)std::make_shared<ElishV4L2EncIntf>(e, mReflector);
         }
     }
 
@@ -68,14 +77,21 @@ public:
             std::shared_ptr<C2Component>* const component) override {
         if (!component) return C2_BAD_VALUE;
         *component = nullptr;
-        const ElishCodecDesc* desc = findDecoderByName(name);
-        if (!desc) return C2_NOT_FOUND;
-
-        auto intf = std::make_shared<ElishV4L2Intf>(*desc, mReflector);
-        c2_node_id_t nodeId = mNextNodeId.fetch_add(1);
-        *component = std::make_shared<ElishV4L2Decoder>(nodeId, std::move(intf));
-        ALOGI("created hardware decoder component %s (node=%u)", desc->name, nodeId);
-        return C2_OK;
+        if (const ElishCodecDesc* desc = findDecoderByName(name)) {
+            auto intf = std::make_shared<ElishV4L2Intf>(*desc, mReflector);
+            c2_node_id_t nodeId = mNextNodeId.fetch_add(1);
+            *component = std::make_shared<ElishV4L2Decoder>(nodeId, std::move(intf));
+            ALOGI("created hardware decoder component %s (node=%u)", desc->name, nodeId);
+            return C2_OK;
+        }
+        if (const ElishEncoderDesc* edesc = findEncoderByName(name)) {
+            auto intf = std::make_shared<ElishV4L2EncIntf>(*edesc, mReflector);
+            c2_node_id_t nodeId = mNextNodeId.fetch_add(1);
+            *component = std::make_shared<ElishV4L2Encoder>(nodeId, std::move(intf));
+            ALOGI("created hardware encoder component %s (node=%u)", edesc->name, nodeId);
+            return C2_OK;
+        }
+        return C2_NOT_FOUND;
     }
 
     c2_status_t createInterface(
@@ -83,13 +99,19 @@ public:
             std::shared_ptr<C2ComponentInterface>* const interface) override {
         if (!interface) return C2_BAD_VALUE;
         *interface = nullptr;
-        const ElishCodecDesc* desc = findDecoderByName(name);
-        if (!desc) return C2_NOT_FOUND;
-
-        auto intf = std::make_shared<ElishV4L2Intf>(*desc, mReflector);
-        c2_node_id_t nodeId = mNextNodeId.fetch_add(1);
-        *interface = std::make_shared<ElishV4L2ComponentInterface>(nodeId, std::move(intf));
-        return C2_OK;
+        if (const ElishCodecDesc* desc = findDecoderByName(name)) {
+            auto intf = std::make_shared<ElishV4L2Intf>(*desc, mReflector);
+            c2_node_id_t nodeId = mNextNodeId.fetch_add(1);
+            *interface = std::make_shared<ElishV4L2ComponentInterface>(nodeId, std::move(intf));
+            return C2_OK;
+        }
+        if (const ElishEncoderDesc* edesc = findEncoderByName(name)) {
+            auto intf = std::make_shared<ElishV4L2EncIntf>(*edesc, mReflector);
+            c2_node_id_t nodeId = mNextNodeId.fetch_add(1);
+            *interface = std::make_shared<ElishV4L2EncComponentInterface>(nodeId, std::move(intf));
+            return C2_OK;
+        }
+        return C2_NOT_FOUND;
     }
 
     std::vector<std::shared_ptr<const C2Component::Traits>> listComponents() override {
@@ -104,6 +126,19 @@ public:
             t->owner = "default";
             if (d.alias && d.alias[0] != '\0') {
                 t->aliases.push_back(d.alias);
+            }
+            list.push_back(std::move(t));
+        }
+        for (const auto& e : getSupportedEncoders()) {
+            auto t = std::make_shared<C2Component::Traits>();
+            t->name = e.name;
+            t->domain = C2Component::DOMAIN_VIDEO;
+            t->kind = C2Component::KIND_ENCODER;
+            t->rank = e.rank;
+            t->mediaType = e.mediaType;
+            t->owner = "default";
+            if (e.alias && e.alias[0] != '\0') {
+                t->aliases.push_back(e.alias);
             }
             list.push_back(std::move(t));
         }
@@ -165,7 +200,7 @@ private:
 }  // namespace elish618
 
 int main() {
-    ALOGI("starting elish618 Venus V4L2 Codec2 AIDL V2 hardware decoder service");
+    ALOGI("starting elish618 Venus V4L2 Codec2 AIDL V2 hardware decoder/encoder service");
 
     for (int w = 0; w < 150; ++w) {
         char smSt[PROP_VALUE_MAX] = {0};

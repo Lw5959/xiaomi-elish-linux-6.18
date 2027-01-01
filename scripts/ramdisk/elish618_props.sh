@@ -150,11 +150,16 @@ if [ -x /debug_ramdisk/resetprop ]; then
 fi
 
 # SM8250 主线 CONFIG_UCLAMP_BUCKETS_COUNT=5（桶宽 204，A55 小核算力 284）。
-# 在 perf-hal 启动前将交互组基线 uclamp.min 设为 45（第 2 桶 408 > 284），
-# 将 display 合成组提至 uclamp.min=60（第 3 桶 612）与 shares=5120（与 top-app 同级），
-# 确保 SurfaceFlinger/RenderEngine/Composer3 在解锁拉起风暴与横竖屏旋转时不被后台进程抢占。
-for cg in top-app foreground foreground_window; do
+# 亮屏交互时将 top-app 隔离至 4-7 大核、uclamp.min=45；foreground 含千余非前台服务，静息维持 0 留给小核；
+# display 合成组保持 uclamp.min=60 与 shares=5120，确保 SurfaceFlinger/RenderEngine/Composer3/Allocator 不被抢占。
+[ -f /dev/cpuset/top-app/cpus ] && echo 4-7 > /dev/cpuset/top-app/cpus 2>/dev/null || true
+for cg in top-app foreground_window; do
   [ -f "/dev/cpuctl/$cg/cpu.uclamp.min" ] && echo 45 > "/dev/cpuctl/$cg/cpu.uclamp.min" 2>/dev/null || true
+  [ -f "/dev/cpuctl/$cg/cpu.uclamp.latency_sensitive" ] && echo 1 > "/dev/cpuctl/$cg/cpu.uclamp.latency_sensitive" 2>/dev/null || true
 done
+[ -f /dev/cpuctl/foreground/cpu.uclamp.min ] && echo 0 > /dev/cpuctl/foreground/cpu.uclamp.min 2>/dev/null || true
+[ -f /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive ] && echo 0 > /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive 2>/dev/null || true
+[ -f /dev/cpuctl/foreground/cpu.shares ] && echo 1024 > /dev/cpuctl/foreground/cpu.shares 2>/dev/null || true
 [ -f /dev/cpuctl/display/cpu.uclamp.min ] && echo 60 > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null || true
+[ -f /dev/cpuctl/display/cpu.uclamp.latency_sensitive ] && echo 1 > /dev/cpuctl/display/cpu.uclamp.latency_sensitive 2>/dev/null || true
 [ -f /dev/cpuctl/display/cpu.shares ] && echo 5120 > /dev/cpuctl/display/cpu.shares 2>/dev/null || true

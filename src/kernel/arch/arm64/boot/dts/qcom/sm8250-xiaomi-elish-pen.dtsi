@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * 小米平板 5 Pro (elish) 灵感笔侧边磁吸无线反充 (IDT P9418 @ i2c8 0x3b) 补全引脚：
+ * 引脚编号核对自本机原厂 DTBO (stock-dtbo-5640715.dts fragment@135)：
+ *   - idt,irq                 = TLMM 113 (0x71, 低有效)
+ *   - idt,reverse-enable      = TLMM 47  (0x2f, 高有效，默认输出低)
+ *   - idt,reverse-booset-enable = TLMM 22 (0x16, 高有效，默认输出低)
+ *   - hall,int3 / hall,int4 / idt,wpc-det 已由补丁 0010 定义在 common.dtsi。
+ */
+
+&idtp9418 {
+	idt-irq-gpios = <&tlmm 113 GPIO_ACTIVE_LOW>;
+	reverse-enable-gpios = <&tlmm 47 GPIO_ACTIVE_HIGH>;
+	reverse-boost-gpios = <&tlmm 22 GPIO_ACTIVE_HIGH>;
+};

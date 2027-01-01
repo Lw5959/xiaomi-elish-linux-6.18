@@ -208,6 +208,43 @@ static void camera_worker_loop(ElishCameraDevice *dev) {
                     sb.release_fence = -1;
                 }
 
+                /* 解析用户点按对焦区域 (Active Array -> Pass 2 半分辨率预览坐标)，供 GPU 精准测量目标区域清晰度 */
+                if (dev->cam_id == 0 && req.settings) {
+                    camera_metadata_ro_entry_t reg {};
+                    if (find_camera_metadata_ro_entry(req.settings, ACAMERA_CONTROL_AF_REGIONS, &reg) == 0 &&
+                        reg.count >= 5) {
+                        int32_t rx0 = reg.data.i32[0];
+                        int32_t ry0 = reg.data.i32[1];
+                        int32_t rx1 = reg.data.i32[2];
+                        int32_t ry1 = reg.data.i32[3];
+                        int32_t wt  = reg.data.i32[4];
+                        if (wt > 0 && rx1 > rx0 + 16 && ry1 > ry0 + 16) {
+                            uint32_t pw = rw / 2U;
+                            uint32_t ph = rh / 2U;
+                            int32_t px0 = (int32_t)(((int64_t)std::clamp(rx0, 0, (int32_t)rw) * pw) / rw);
+                            int32_t py0 = (int32_t)(((int64_t)std::clamp(ry0, 0, (int32_t)rh) * ph) / rh);
+                            int32_t px1 = (int32_t)(((int64_t)std::clamp(rx1, 0, (int32_t)rw) * pw) / rw);
+                            int32_t py1 = (int32_t)(((int64_t)std::clamp(ry1, 0, (int32_t)rh) * ph) / rh);
+                            /* 确保对焦采样窗至少 240x240 预览像素，避免极小点按框受噪声起伏影响 */
+                            int32_t cx = (px0 + px1) / 2;
+                            int32_t cy = (py0 + py1) / 2;
+                            int32_t hw = std::max(120, (px1 - px0) / 2);
+                            int32_t hh = std::max(120, (py1 - py0) / 2);
+                            px0 = std::clamp(cx - hw, 8, (int32_t)pw - 16);
+                            py0 = std::clamp(cy - hh, 8, (int32_t)ph - 16);
+                            px1 = std::clamp(cx + hw, px0 + 16, (int32_t)pw - 8);
+                            py1 = std::clamp(cy + hh, py0 + 16, (int32_t)ph - 8);
+                            dev->af_roi_x0 = (uint32_t)px0;
+                            dev->af_roi_y0 = (uint32_t)py0;
+                            dev->af_roi_x1 = (uint32_t)px1;
+                            dev->af_roi_y1 = (uint32_t)py1;
+                            dev->af_roi_valid = true;
+                        } else {
+                            dev->af_roi_valid = false;
+                        }
+                    }
+                }
+
                 const auto *raw = static_cast<const uint8_t *>(dev->v4l2_bufs[vbuf.index].addr);
                 bool is_bggr = (dev->raw_pixfmt == V4L2_PIX_FMT_SBGGR10P);
                 gpu_done = gpu_isp_process_frame(dev, raw, dev->raw_stride, rw, rh, is_bggr,
@@ -315,16 +352,36 @@ static int hal3_process_capture_request(const camera3_device_t *d, camera3_captu
     ElishCameraDevice *dev = to_elish_dev(d);
     if (!dev || !req || req->num_output_buffers == 0 || !req->output_buffers) return -EINVAL;
 
+    camera_metadata_t *req_settings = nullptr;
     if (req->settings) {
+        /* 当前帧完整保留原始触发标签；写入 last_settings 供后续重复帧复用前必须清零一次性触发器，
+         * 否则单次点按对焦会把 AF_TRIGGER_START 永久带到每一帧重复请求，导致马达反复拉风箱。 */
+        req_settings = clone_camera_metadata(req->settings);
         if (dev->last_settings) free_camera_metadata(dev->last_settings);
         dev->last_settings = clone_camera_metadata(req->settings);
-    } else if (!dev->last_settings) {
-        dev->last_settings = build_default_request(dev->cam_id, CAMERA3_TEMPLATE_PREVIEW);
+        if (dev->last_settings) {
+            uint8_t af_idle = ACAMERA_CONTROL_AF_TRIGGER_IDLE;
+            uint8_t ae_idle = ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
+            camera_metadata_ro_entry_t e {};
+            if (find_camera_metadata_ro_entry(dev->last_settings, ACAMERA_CONTROL_AF_TRIGGER, &e) == 0 &&
+                e.count > 0 && e.data.u8[0] != af_idle) {
+                upsert_metadata(dev->last_settings, ACAMERA_CONTROL_AF_TRIGGER, &af_idle, 1);
+            }
+            if (find_camera_metadata_ro_entry(dev->last_settings, ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER, &e) == 0 &&
+                e.count > 0 && e.data.u8[0] != ae_idle) {
+                upsert_metadata(dev->last_settings, ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER, &ae_idle, 1);
+            }
+        }
+    } else {
+        if (!dev->last_settings) {
+            dev->last_settings = build_default_request(dev->cam_id, CAMERA3_TEMPLATE_PREVIEW);
+        }
+        req_settings = dev->last_settings ? clone_camera_metadata(dev->last_settings) : nullptr;
     }
 
     PendingRequest pr {};
     pr.frame_number = req->frame_number;
-    pr.settings = dev->last_settings ? clone_camera_metadata(dev->last_settings) : nullptr;
+    pr.settings = req_settings;
     pr.out_bufs.assign(req->output_buffers, req->output_buffers + req->num_output_buffers);
 
     {
@@ -415,7 +472,8 @@ static int mod_get_camera_info(int camera_id, struct camera_info *info) {
     info->orientation = get_sensor_orientation(camera_id);
     info->device_version = CAMERA_DEVICE_API_VERSION_3_2;
     info->static_camera_characteristics = g_static_meta[camera_id];
-    info->resource_cost = 50;
+    /* 前后摄共享 TITAN_TOP_GDSC / vreg_l1c_1p8 与 camss，设为 100 强制系统串行关闭旧相机再开新相机 */
+    info->resource_cost = 100;
     info->conflicting_devices = nullptr;
     info->conflicting_devices_length = 0;
     return 0;

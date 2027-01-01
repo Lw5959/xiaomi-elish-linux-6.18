@@ -45,6 +45,7 @@ __attribute__((visibility("hidden"), aligned(64)))
 void *g_gles_slots[GLES_FORWARD_COUNT];
 
 typedef void (*PFN_glLinkProgram)(GLuint program);
+typedef void (*PFN_glShaderSource)(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length);
 typedef void (*PFN_glGetProgramiv)(GLuint program, GLenum pname, GLint *params);
 typedef void (*PFN_glGetAttachedShaders)(GLuint program, GLsizei maxCount, GLsizei *count, GLuint *shaders);
 typedef void (*PFN_glGetShaderiv)(GLuint shader, GLenum pname, GLint *params);
@@ -53,6 +54,7 @@ typedef void (*PFN_glBindAttribLocation)(GLuint program, GLuint index, const GLc
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static PFN_glLinkProgram real_glLinkProgram = NULL;
+static PFN_glShaderSource real_glShaderSource = NULL;
 static PFN_glGetProgramiv real_glGetProgramiv = NULL;
 static PFN_glGetAttachedShaders real_glGetAttachedShaders = NULL;
 static PFN_glGetShaderiv real_glGetShaderiv = NULL;
@@ -78,6 +80,41 @@ static bool glsl_has_ident(const char *src, const char *ident) {
     return false;
 }
 
+/* 在定长分片内检索关键字，避免未以 '\0' 结尾的 glShaderSource 分片越界 */
+static bool chunk_has_substr(const char *buf, size_t buf_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || buf_len < nlen) {
+        return false;
+    }
+    size_t limit = buf_len - nlen;
+    for (size_t i = 0; i <= limit; ++i) {
+        if (buf[i] == needle[0] && memcmp(buf + i, needle, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 检测着色器是否真实使用 layout(yuv) 输出限定符 */
+static bool glsl_has_layout_yuv(const char *src) {
+    const char *p = src;
+    while ((p = strstr(p, "layout")) != NULL) {
+        bool left_ok = (p == src) || !is_ident_char(p[-1]);
+        p += 6;
+        if (!left_ok || is_ident_char(*p)) {
+            continue;
+        }
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (*p != '(') continue;
+        ++p;
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (strncmp(p, "yuv", 3) == 0 && !is_ident_char(p[3])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void init_real_gles(void) {
     const char *orig_path = "/system/lib64/drm/libGLESv2_orig.so";
     void *handle = dlopen(orig_path, RTLD_NOW | RTLD_LOCAL);
@@ -92,6 +129,7 @@ static void init_real_gles(void) {
     }
 
     real_glLinkProgram = (PFN_glLinkProgram)dlsym(handle, "glLinkProgram");
+    real_glShaderSource = (PFN_glShaderSource)dlsym(handle, "glShaderSource");
     real_glGetProgramiv = (PFN_glGetProgramiv)dlsym(handle, "glGetProgramiv");
     real_glGetAttachedShaders = (PFN_glGetAttachedShaders)dlsym(handle, "glGetAttachedShaders");
     real_glGetShaderiv = (PFN_glGetShaderiv)dlsym(handle, "glGetShaderiv");
@@ -102,6 +140,105 @@ static void init_real_gles(void) {
 __attribute__((constructor))
 static void elish618_gles_ctor(void) {
     pthread_once(&g_init_once, init_real_gles);
+}
+
+/*
+ * 小米相机 CandySDK (libMiFilterSDK.so / GlslManager.cpp) 在所有片段着色器头部都会无条件拼接
+ * `#extension GL_EXT_YUV_target : require`，但前后摄切换模糊 (TiltBlurEffect) 等普通 RGB 滤镜
+ * 并不使用任何 YUV 目标或采样语法；在主线 ANGLE + Turnip 下该扩展不被支持，导致着色器编译报错
+ * 并返回 GLError 0x502，切换过渡退化为白屏。
+ * 仅当着色器未引用任何 YUV 专属语法时，将该 #extension 指令整行以空格置空（保持行号不变）。
+ */
+__attribute__((visibility("default")))
+void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length) {
+    pthread_once(&g_init_once, init_real_gles);
+    if (!real_glShaderSource) {
+        return;
+    }
+    if (count <= 0 || !string) {
+        real_glShaderSource(shader, count, string, length);
+        return;
+    }
+
+    size_t total_len = 0;
+    bool has_yuv_ext = false;
+    for (GLsizei i = 0; i < count; ++i) {
+        if (!string[i]) continue;
+        size_t slen = (length && length[i] >= 0) ? (size_t)length[i] : strlen(string[i]);
+        if (total_len > 512U * 1024U - slen) {
+            real_glShaderSource(shader, count, string, length);
+            return;
+        }
+        total_len += slen;
+        if (!has_yuv_ext && chunk_has_substr(string[i], slen, "GL_EXT_YUV_target")) {
+            has_yuv_ext = true;
+        }
+    }
+
+    if (!has_yuv_ext || total_len == 0) {
+        real_glShaderSource(shader, count, string, length);
+        return;
+    }
+
+    GLchar *full = (GLchar *)malloc(total_len + 1);
+    if (!full) {
+        real_glShaderSource(shader, count, string, length);
+        return;
+    }
+
+    size_t pos = 0;
+    for (GLsizei i = 0; i < count; ++i) {
+        if (!string[i]) continue;
+        size_t slen = (length && length[i] >= 0) ? (size_t)length[i] : strlen(string[i]);
+        memcpy(full + pos, string[i], slen);
+        pos += slen;
+    }
+    full[pos] = '\0';
+
+    /* 若着色器真实依赖 YUV FBO/采样扩展，保持原样交由上层走既定回退 */
+    if (glsl_has_layout_yuv(full) ||
+        glsl_has_ident(full, "__samplerExternal2DY2YEXT") ||
+        glsl_has_ident(full, "yuv_2_rgb") ||
+        glsl_has_ident(full, "rgb_2_yuv")) {
+        free(full);
+        real_glShaderSource(shader, count, string, length);
+        return;
+    }
+
+    bool patched = false;
+    char *scan = full;
+    while ((scan = strstr(scan, "GL_EXT_YUV_target")) != NULL) {
+        char *line_start = scan;
+        while (line_start > full && line_start[-1] != '\n') {
+            --line_start;
+        }
+        char *p = line_start;
+        while (*p == ' ' || *p == '\t') ++p;
+        char *line_end = scan;
+        while (*line_end && *line_end != '\n' && *line_end != '\r') {
+            ++line_end;
+        }
+        if (strncmp(p, "#extension", 10) == 0) {
+            memset(line_start, ' ', (size_t)(line_end - line_start));
+            patched = true;
+        }
+        scan = line_end;
+    }
+
+    if (patched) {
+        static int s_strip_logs = 0;
+        if (s_strip_logs < 8) {
+            ++s_strip_logs;
+            __android_log_print(ANDROID_LOG_INFO, LOG_TAG,
+                                "stripped unused #extension GL_EXT_YUV_target for shader %u",
+                                shader);
+        }
+        const GLchar *src_ptr = full;
+        real_glShaderSource(shader, 1, &src_ptr, NULL);
+    } else {
+        real_glShaderSource(shader, count, string, length);
+    }
+    free(full);
 }
 
 __attribute__((visibility("default")))

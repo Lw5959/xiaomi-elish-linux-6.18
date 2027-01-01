@@ -25,13 +25,27 @@ if [ "$1" = "--mount-apex-codec2" ]; then
       logk "overlayfs /apex/com.android.media.swcodec/bin failed"
     fi
   fi
+  # 仅在 KGSL 模式下，于 APEX 挂载完成后同步将 DMA-BUF 后端 libion.so 绑定至 VNDK v30，
+  # 使 vendor 命名空间下的闭源 libgsl/libOpenCL/libEGL_adreno/libGLESv2_adreno 零报错开箱工作。
+  if [ -c /dev/kgsl-3d0 ] && [ -f /dev/elish618_ov/libion64.so ]; then
+    for vndk_ion in /apex/com.android.vndk.v30/lib64/libion.so /apex/com.android.vndk.v30@1/lib64/libion.so; do
+      if [ -f "$vndk_ion" ]; then
+        mount -o bind /dev/elish618_ov/libion64.so "$vndk_ion" 2>/dev/kmsg && \
+          logk "KGSL mode: bind-mounted DMA-BUF libion.so onto $vndk_ion"
+      fi
+    done
+  fi
   exit 0
 fi
 
 echo 0 > /sys/fs/selinux/enforce 2>/dev/null || setenforce 0 2>/dev/null || true
 
-# 统一将主线 DRM 渲染节点标记为 gpu_device（与原厂 /dev/kgsl-3d0 相同），消除应用/游戏访问时的 SELinux avc 拒绝
+# 统一将主线 DRM 渲染节点与 KGSL 节点标记为 gpu_device，消除应用/游戏访问时的 SELinux avc 拒绝
 chcon u:object_r:gpu_device:s0 /dev/dri/renderD128 2>/dev/null || true
+if [ -c /dev/kgsl-3d0 ]; then
+  chmod 0666 /dev/kgsl-3d0 2>/dev/null || true
+  chcon u:object_r:gpu_device:s0 /dev/kgsl-3d0 2>/dev/null || true
+fi
 
 # 挂载 tracefs 供 SurfaceFlinger / libhwui / SystemUI 帧调度无锁打点，消除打开失败的系统调用开销
 mkdir -p /sys/kernel/tracing 2>/dev/null || true
@@ -93,33 +107,19 @@ if [ -f /debug_ramdisk/vintf_bootctrl_618.xml ] && [ -f /vendor/etc/vintf/manife
   mount -o bind /debug_ramdisk/vintf_bootctrl_618.xml /vendor/etc/vintf/manifest/android.hardware.boot@1.1.xml 2>/dev/kmsg && \
     logk "bind-mounted AIDL IBootControl V1 + HIDL 1.1 manifest"
 fi
+if [ -f /debug_ramdisk/vintf_wifi_618.xml ] && [ -f /vendor/etc/vintf/manifest/android.hardware.wifi@1.0-service.xml ]; then
+  mount -o bind /debug_ramdisk/vintf_wifi_618.xml /vendor/etc/vintf/manifest/android.hardware.wifi@1.0-service.xml 2>/dev/kmsg && \
+    logk "bind-mounted AIDL IWifi V1 (mainline ath11k) manifest"
+fi
+if [ -f /debug_ramdisk/vintf_power_618.xml ] && [ -f /vendor/etc/vintf/manifest/power.xml ]; then
+  mount -o bind /debug_ramdisk/vintf_power_618.xml /vendor/etc/vintf/manifest/power.xml 2>/dev/kmsg && \
+    logk "bind-mounted native 6.18 AIDL IPower V1 manifest"
+fi
 
-# 通过内存 overlayfs 将 Turnip Vulkan 与 32/64 位 mapper.elish618.so 注入 /vendor/lib[64]/hw
+# 通过内存 overlayfs 将 Turnip Vulkan、32/64 位 mapper.elish618.so、原生 DisplayFeature HAL 与 hostapd 垫片注入 /vendor/lib[64]/hw
 # 注意：early-init 下 umask=0077，必须显式 chmod 0755 否则非 root 进程 (uid=1000) 无法遍历目录
 umask 022
 mkdir -p /dev/elish618_ov
-# K81A 的启动、返回、滑动和拖动仍请求 4.19 的 sched_boost。只替换已核对的原厂表。
-# 拖动与惯性滑动是不同提示；拖动原本没有超时，增加上限避免应用异常退出后保持提示。
-# 主线 CONFIG_UCLAMP_BUCKETS_COUNT=5（桶宽 204，A55 小核算力 284），原 30%（307）向下取整到 204 仍落小核；
-# 改为 60%（614 -> 落入第 3 桶 612）使启动、返回与滑动提示真正把前景线程推上大核高频。
-perf_config=/vendor/etc/perf/perfboostsconfig.xml
-perf_overlay=/dev/elish618_ov/perfboostsconfig.xml
-if [ ! -e /proc/sys/kernel/sched_boost ] &&
-   [ "$(sha256sum "$perf_config" | cut -d' ' -f1)" = abe9dab1f421553dda6e95db07b377127aacdcc4664f017065a36e07aa0d95a6 ]; then
-  if sed -E '/Id="0x0000108[12]" Type="1" Enable="true" .*Target="kona"/,/\/>/s/0x40C00000, 0x1,/0x40CAC000, 60,/g;
-              /Id="0x0000108[07]" Type="[124]" Enable="true" .*Target="kona" Fps=/,/\/>/ {
-                s/Timeout="0"/Timeout="1500"/
-                s/0x40C00000, (0x)?2,/0x40CAC000, 60,/g
-              }' \
-       "$perf_config" > "$perf_overlay" &&
-     [ "$(grep -c '0x40CAC000, 60,' "$perf_overlay")" = 18 ] &&
-     chcon u:object_r:vendor_configs_file:s0 "$perf_overlay" &&
-     mount -o bind "$perf_overlay" "$perf_config"; then
-    logk "using scoped top-app uclamp=60 hints for launch, resume and scrolling"
-  else
-    logk "perf hint overlay unavailable, retaining vendor configuration"
-  fi
-fi
 if /system/bin/sh /debug_ramdisk/elish618_mediadrm.sh 2>/dev/kmsg; then
   logk "MediaDrm: using declared factories and stock HIDL fallback"
 else
@@ -128,6 +128,45 @@ fi
 mount -t tmpfs -o mode=0755 tmpfs /dev/elish618_ov 2>/dev/kmsg || true
 mkdir -p /dev/elish618_ov/hw64_u /dev/elish618_ov/hw64_w /dev/elish618_ov/hw32_u /dev/elish618_ov/hw32_w
 chmod 0755 /dev/elish618_ov /dev/elish618_ov/hw64_u /dev/elish618_ov/hw64_w /dev/elish618_ov/hw32_u /dev/elish618_ov/hw32_w
+
+# 覆盖原厂 4.19 Wi-Fi P2P/WPA 配置：关闭 P2P GO 11ax HE 并禁用全部 DFS 信道，修复小米互传建组卡死
+if [ -f /vendor/etc/wifi/p2p_supplicant_overlay.conf ]; then
+  printf '%s\n' \
+    'disable_scan_offload=1' \
+    'p2p_no_group_iface=1' \
+    'persistent_reconnect=1' \
+    'bss_max_count=400' \
+    'p2p_go_he=0' \
+    'p2p_chan_list_dfs_disable=1' \
+    'p2p_chan_list_only_sta_dfs_enable=0' \
+    'p2p_pref_list_dfs_disable=1' \
+    'p2p_go_dfs_disable=1' \
+    > /dev/elish618_ov/p2p_supplicant_overlay.conf
+  chmod 0644 /dev/elish618_ov/p2p_supplicant_overlay.conf
+  chcon u:object_r:vendor_configs_file:s0 /dev/elish618_ov/p2p_supplicant_overlay.conf 2>/dev/null || true
+  mount -o bind /dev/elish618_ov/p2p_supplicant_overlay.conf /vendor/etc/wifi/p2p_supplicant_overlay.conf 2>/dev/kmsg && \
+    logk "bind-mounted 6.18 p2p_supplicant_overlay.conf (non-DFS / non-HE for MiShare)"
+fi
+if [ -f /vendor/etc/wifi/wpa_supplicant_overlay.conf ]; then
+  printf '%s\n' \
+    'disable_scan_offload=1' \
+    'p2p_disabled=1' \
+    'tdls_external_control=1' \
+    'wowlan_triggers=magic_pkt' \
+    'bss_max_count=400' \
+    'interworking=1' \
+    'config_methods=virtual_display virtual_push_button keypad' \
+    'driver_param="no_rrm=1"' \
+    'p2p_chan_list_dfs_disable=1' \
+    'p2p_chan_list_only_sta_dfs_enable=0' \
+    'p2p_pref_list_dfs_disable=1' \
+    'p2p_go_dfs_disable=1' \
+    > /dev/elish618_ov/wpa_supplicant_overlay.conf
+  chmod 0644 /dev/elish618_ov/wpa_supplicant_overlay.conf
+  chcon u:object_r:vendor_configs_file:s0 /dev/elish618_ov/wpa_supplicant_overlay.conf 2>/dev/null || true
+  mount -o bind /dev/elish618_ov/wpa_supplicant_overlay.conf /vendor/etc/wifi/wpa_supplicant_overlay.conf 2>/dev/kmsg && \
+    logk "bind-mounted 6.18 wpa_supplicant_overlay.conf (non-DFS)"
+fi
 
 # 经 /vendor/bin/hw overlayfs 暴露 elish618_bootctrl（复用 vendor linker 命名空间加载 libboot_control_qti.so），
 # 图形 HAL bind-mount 必须在其后执行，避免被 /vendor/bin/hw 叠加层遮蔽。
@@ -247,6 +286,7 @@ fi
 # 提供独立退出码 0 的空脚本（避免绑定 toybox 符号链接 /system/bin/true 时因 argv[0]=flags_health_check 退出 127）
 printf '#!/system/bin/sh\nexit 0\n' > /dev/elish618_ov/noop.sh
 chmod 0755 /dev/elish618_ov/noop.sh
+chcon u:object_r:flags_health_check_exec:s0 /dev/elish618_ov/noop.sh 2>/dev/null || true
 if [ -f /system/bin/flags_health_check ]; then
   mount -o bind /dev/elish618_ov/noop.sh /system/bin/flags_health_check 2>/dev/kmsg && \
     logk "bind-mounted noop.sh onto /system/bin/flags_health_check"
@@ -259,6 +299,11 @@ for vf in \
   /vendor/etc/vintf/manifest/*gnss*.xml \
   /vendor/etc/vintf/manifest/*c2*.xml \
   /vendor/etc/vintf/manifest/android.hardware.wifi@1.0-service.xml \
+  /vendor/etc/vintf/manifest/*thermal@2.0*.xml \
+  /vendor/etc/vintf/manifest/*limits*.xml \
+  /vendor/etc/vintf/manifest/*servicetracker*.xml \
+  /vendor/etc/vintf/manifest/*mimd*.xml \
+  /vendor/etc/vintf/manifest/*mioob*.xml \
   /vendor/etc/vintf/manifest/*cit*.xml \
   /vendor/etc/vintf/manifest/*mfidoca*.xml \
   /vendor/etc/vintf/manifest/*midevauth*.xml \
@@ -275,6 +320,7 @@ for vf in \
   case "$vf" in
     *fingerprint*.xml|*fpc*.xml|*mtdservice*.xml) [ ! -f /debug_ramdisk/elish_fpc.ko ] || continue ;;
     *c2*.xml) [ ! -f /debug_ramdisk/vintf_codec2_618.xml ] || continue ;;
+    *android.hardware.wifi@1.0-service.xml) [ ! -f /debug_ramdisk/vintf_wifi_618.xml ] || continue ;;
   esac
   [ -f "$vf" ] && mount -o bind /dev/elish618_ov/empty_vintf.xml "$vf" 2>/dev/kmsg || true
 done
@@ -308,6 +354,16 @@ if [ -f /debug_ramdisk/camera.qcom.so ]; then
   cp /debug_ramdisk/camera.qcom.so /dev/elish618_ov/hw64_u/camera.qcom.so
   chmod 0644 /dev/elish618_ov/hw64_u/camera.qcom.so
   chcon u:object_r:vendor_file:s0 /dev/elish618_ov/hw64_u/camera.qcom.so 2>/dev/null || true
+fi
+if [ -f /debug_ramdisk/displayfeature.default.so ]; then
+  cp /debug_ramdisk/displayfeature.default.so /dev/elish618_ov/hw64_u/displayfeature.default.so
+  chmod 0644 /dev/elish618_ov/hw64_u/displayfeature.default.so
+  chcon u:object_r:vendor_file:s0 /dev/elish618_ov/hw64_u/displayfeature.default.so 2>/dev/null || true
+fi
+if [ -f /debug_ramdisk/libelish618_hostapd_shim.so ]; then
+  cp /debug_ramdisk/libelish618_hostapd_shim.so /dev/elish618_ov/hw64_u/libelish618_hostapd_shim.so
+  chmod 0644 /dev/elish618_ov/hw64_u/libelish618_hostapd_shim.so
+  chcon u:object_r:vendor_file:s0 /dev/elish618_ov/hw64_u/libelish618_hostapd_shim.so 2>/dev/null || true
 fi
 
 # 部署主线 QDSP6 + 8x CS35L41 + VA-Macro DMIC 的 32/64 位 ALSA Audio Primary HAL (audio.primary.kona.so)
@@ -375,6 +431,16 @@ if [ -f /debug_ramdisk/libGLESv2.so ] && [ -f /debug_ramdisk/libGLESv3.so ] && [
   fi
 fi
 
+# 仅在显式启用 KGSL（/dev/kgsl-3d0 存在）时，用 DMA-BUF 后端 libion.so 替换 Android 17 的 -1 空桩
+# /system/lib64/libion.so，使闭源 Adreno libgsl/libOpenCL/libEGL_adreno/libGLESv2_adreno 开箱可用。
+if [ -c /dev/kgsl-3d0 ] && [ -f /debug_ramdisk/libion.so ] && [ -f /system/lib64/libion.so ]; then
+  cp /debug_ramdisk/libion.so /dev/elish618_ov/libion64.so
+  chmod 0644 /dev/elish618_ov/libion64.so
+  chcon u:object_r:system_lib_file:s0 /dev/elish618_ov/libion64.so 2>/dev/null || true
+  mount -o bind /dev/elish618_ov/libion64.so /system/lib64/libion.so 2>/dev/kmsg && \
+    logk "KGSL mode: bind-mounted DMA-BUF libion.so onto /system/lib64/libion.so"
+fi
+
 # 在 zygote64/netd 启动前修补并挂载 libhwui.so 与 liboemnetdimpl.so 内存副本（恢复毛玻璃卡片背景并永久旁路 tc_limiter 后台丢包限速）
 if [ -x /debug_ramdisk/elish618_gpumem_bpf ] && [ -f /system/lib64/libhwui.so ]; then
   if /debug_ramdisk/elish618_gpumem_bpf --patch-hwui /system/lib64/libhwui.so /dev/elish618_ov/libhwui.so 2>/dev/kmsg; then
@@ -406,8 +472,8 @@ echo 0 > /proc/sys/vm/watermark_boost_factor 2>/dev/null || true
 echo 32768 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
 echo 100 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
 echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
-echo 10 > /proc/sys/vm/swappiness 2>/dev/null || true
-echo 5000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
+echo 30 > /proc/sys/vm/swappiness 2>/dev/null || true
+echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
 # 正常开机时避免早期 USB 控制器自动挂起。
 if [ "$boot_mode" != charger ]; then
   for udev in /sys/bus/platform/devices/*a600000*/power/control /sys/class/udc/*/device/power/control; do

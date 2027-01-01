@@ -1,5 +1,5 @@
 // 针对已经完成 OS 移植的线刷包更新启动镜像，保留该包各自的 Magisk 配置和 ODM。
-import {readFileSync, writeFileSync, mkdirSync} from "node:fs";
+import {existsSync, readFileSync, writeFileSync, mkdirSync} from "node:fs";
 import {
     components, extraFiles, kernelDir, readComponent, softwareFace,
     updateInit, updateVendorManifest, useFpc, useMiTee,
@@ -29,16 +29,34 @@ function appendFile(records, header, file, inode, data, mode = 0o100644) {
 }
 
 // Android boot v3 使用 4 KiB 页，newc 内每个文件的名称和数据分别对齐到 4 字节。
-function rebuildBoot(name, {sourceName = name, bootImage = image, overrides = null, ksu = false} = {}) {
+function rebuildBoot(name, {sourceName = name, bootImage = image, overrides = null, ksu = false, ksuLkm = null, bootCmdline = null} = {}) {
     const readComp = key => overrides?.has(key) ? readFileSync(overrides.get(key)) : readComponent(key);
     const old = readFileSync(join(base, sourceName));
     const header = Buffer.from(old.subarray(0, 4096));
     assert.equal(header.toString("ascii", 0, 8), "ANDROID!");
     assert.equal(header.readUInt32LE(40), 3);
+    if (bootCmdline) {
+        assert(Buffer.byteLength(bootCmdline, "ascii") < 1536, "boot cmdline 超过 Boot Header v3 上限");
+        header.fill(0, 44, 44 + 1536);
+        header.write(bootCmdline, 44, "ascii");
+    }
     const start = 4096 + align(header.readUInt32LE(8), 4096);
     const cpio = gunzipSync(old.subarray(start, start + header.readUInt32LE(12)));
     const pending = new Map(components);
     const bootExtra = [...extraFiles];
+    // GKI 内核将 v4l2-mem2mem / videobuf2-dma-contig 直接内建进 vmlinux，不再打包独立 .ko
+    for (const modName of ["v4l2-mem2mem.ko", "videobuf2-dma-contig.ko"]) {
+        if (pending.has(modName) && !existsSync(pending.get(modName))) {
+            pending.delete(modName);
+        }
+    }
+    for (const optMod of ["qcom-camss-icp.ko", "qcom-camss-bps.ko", "qcom-camss-ipe.ko"]) {
+        const p = join(kernelDir, optMod);
+        if (existsSync(p) && !pending.has(optMod)) {
+            pending.set(optMod, p);
+            bootExtra.push(optMod);
+        }
+    }
     if (ksu) {
         pending.set("elish618_ksu.sh", "scripts/ramdisk/elish618_ksu.sh");
         bootExtra.push("elish618_ksu.sh");
@@ -65,6 +83,7 @@ function rebuildBoot(name, {sourceName = name, bootImage = image, overrides = nu
     const records = [];
     let hasManifest = false;
     let hasTurnip = false;
+    let origInit = null;
     let moduleHeader;
     let nextInode = 1;
     let offset = 0;
@@ -87,13 +106,28 @@ function rebuildBoot(name, {sourceName = name, bootImage = image, overrides = nu
         assert(!file.startsWith("overlay.d/sbin/miface__"), "请使用未启用人脸试验的 FPC 底包");
         if (chargerFiles.has(file) || overlaySystemFiles.has(file) || file === "overlay.d/sbin/adbd_elish" ||
             (ksu && file === "overlay.d/sbin/elish618_noroot.sh") ||
+            (ksuLkm && (file === "init.real" || file === "init.magisk" || file === "kernelsu.ko")) ||
             (useMiTee && file === "overlay.d/sbin/" + key && softwareFace.has(key))) {
+            offset = next;
+            continue;
+        }
+        // KernelSU 官方 LKM 模式：/init 为未改动的官方 ksuinit，/init.real 为极简交接桩，
+        // 原 magiskinit 存于 /init.magisk，由交接桩原子还原为常规文件 /init 避免软链失效。
+        if (ksuLkm && file === "init") {
+            origInit = Buffer.from(cpio.subarray(body, body + size));
             offset = next;
             continue;
         }
         if (file === "overlay.d/sbin/ashmem_linux.ko")
             moduleHeader = Buffer.from(cpio.subarray(offset, offset + 110));
         if (file === "TRAILER!!!") {
+            if (ksuLkm) {
+                assert(origInit && origInit.length > 0, "boot_noroot.img 缺少原始 /init");
+                appendFile(records, Buffer.from(moduleHeader), "init.magisk", nextInode++, origInit, 0o100755);
+                appendFile(records, Buffer.from(moduleHeader), "init.real", nextInode++, readFileSync(ksuLkm.handoffPath), 0o100755);
+                appendFile(records, Buffer.from(moduleHeader), "init", nextInode++, readFileSync(ksuLkm.initPath), 0o100755);
+                appendFile(records, Buffer.from(moduleHeader), "kernelsu.ko", nextInode++, readFileSync(ksuLkm.modulePath), 0o100755);
+            }
             for (const [path, data] of chargerFiles) {
                 appendFile(records, Buffer.from(moduleHeader), path, nextInode++, data ?? Buffer.alloc(0),
                     data ? 0o100644 : 0o40755);
@@ -104,8 +138,9 @@ function rebuildBoot(name, {sourceName = name, bootImage = image, overrides = nu
             }
             for (const name of bootExtra) {
                 if (!pending.has(name)) continue;
-                const mode = ["elish618_thermal", "elish618_wait_wifi", "elish618_codec2", "elish618_bootctrl", "elish618_office_index.sh", "elish618_ksu.sh"].includes(name) ? 0o100755 : 0o100644;
-                appendFile(records, Buffer.from(moduleHeader), "overlay.d/sbin/" + name, nextInode++, readComp(name), mode);
+                const mode = ["elish618_thermal", "elish618_power", "elish618_memtrack", "elish618_wait_wifi", "elish618_wifi", "elish618_codec2", "elish618_bootctrl", "elish618_office_index.sh", "elish618_ksu.sh"].includes(name) || name.endsWith(".sh") ? 0o100755 : 0o100644;
+                const data = components.has(name) ? readComp(name) : readFileSync(pending.get(name));
+                appendFile(records, Buffer.from(moduleHeader), "overlay.d/sbin/" + name, nextInode++, data, mode);
                 pending.delete(name);
             }
         }
@@ -151,7 +186,7 @@ function rebuildBoot(name, {sourceName = name, bootImage = image, overrides = nu
 
 // 普通树与 ABL 树共用板级配置，分别按目标树的符号解析。
 const boardOverlay = join(output, "..", "elish-board.dtbo");
-const boardDtsi = ["hall", "audio", "gpu", "thermal", "keyboard"].map(part =>
+const boardDtsi = ["hall", "audio", "cdsp", "gpu", "thermal", "keyboard"].map(part =>
     readFileSync(`src/kernel/arch/arm64/boot/dts/qcom/sm8250-xiaomi-elish-${part}.dtsi`, "utf8"));
 execFileSync("dtc", ["-@", "-I", "dts", "-O", "dtb", "-o", boardOverlay, "-"], {
     input: "/dts-v1/;\n/plugin/;\n" + boardDtsi.join("\n"),
@@ -266,25 +301,56 @@ function rebuildVendorBoot() {
     console.log(name, "touch ->", display, handle);
 }
 
-rebuildBoot("boot.img");
+const extraBootCmdline = process.env.ELISH_BOOT_CMDLINE || null;
+rebuildBoot("boot.img", {bootCmdline: extraBootCmdline});
 if (useMiTee) process.exit(0);
-rebuildBoot("boot_noroot.img");
-if (process.env.ELISH_KSU_DIST_DIR) {
-    const ksuDist = process.env.ELISH_KSU_DIST_DIR;
-    const ksuQtee = process.env.ELISH_KSU_QTEE_DIR;
-    const ksuImage = readFileSync(join(ksuDist, "Image"));
-    assert(ksuImage.includes("KernelSU"), "ELISH_KSU_DIST_DIR/Image 未包含 KernelSU 内核代码");
+if (process.env.ELISH_SKIP_NOROOT !== "1") {
+    rebuildBoot("boot_noroot.img", {bootCmdline: extraBootCmdline});
+}
+const ksuDist = process.env.ELISH_KSU_DIST_DIR || (existsSync(join(kernelDir, "kernelsu.ko")) ? kernelDir : "");
+if (ksuDist) {
+    const lkmModulePath = join(ksuDist, "kernelsu.ko");
+    const isLkm = existsSync(lkmModulePath);
+    const sameKernel = ksuDist === kernelDir;
+    const ksuImage = sameKernel ? image : readFileSync(join(ksuDist, "Image"));
     const ksuOverrides = new Map([["elish618_ksu.sh", "scripts/ramdisk/elish618_ksu.sh"]]);
-    for (const mod of ["ashmem_linux", "elish_dual_fg", "qcomtee", "nt36523_ts", "v4l2-mem2mem",
-                       "venus-core", "venus-dec", "venus-enc", "videobuf2-dma-contig"]) {
-        ksuOverrides.set(mod + ".ko", join(ksuDist, mod + ".ko"));
-    }
-    if (useFpc) {
-        assert(ksuQtee, "启用 ELISH_FPC=1 打包 KSU 镜像时必须指定 ELISH_KSU_QTEE_DIR");
-        for (const file of ["elish_fpc.ko", "elish_qseecom.ko", "libion.so"]) {
-            ksuOverrides.set(file, join(ksuQtee, file));
+    if (!sameKernel) {
+        const ksuQtee = process.env.ELISH_KSU_QTEE_DIR;
+        for (const mod of ["ashmem_linux", "elish_dual_fg", "qcomtee", "nt36523_ts", "v4l2-mem2mem",
+                           "venus-core", "venus-dec", "venus-enc", "videobuf2-dma-contig"]) {
+            ksuOverrides.set(mod + ".ko", join(ksuDist, mod + ".ko"));
+        }
+        if (useFpc) {
+            assert(ksuQtee, "启用 ELISH_FPC=1 打包独立 KSU 镜像时必须指定 ELISH_KSU_QTEE_DIR");
+            for (const file of ["elish_fpc.ko", "elish_qseecom.ko", "libion.so"]) {
+                ksuOverrides.set(file, join(ksuQtee, file));
+            }
         }
     }
-    rebuildBoot("boot_ksu.img", {sourceName: "boot_noroot.img", bootImage: ksuImage, overrides: ksuOverrides, ksu: true});
+    if (isLkm) {
+        const ksuInitPath = existsSync(join(ksuDist, "ksuinit-aarch64"))
+            ? join(ksuDist, "ksuinit-aarch64")
+            : "build/ksu/ksuinit-aarch64";
+        const handoffPath = "build/graphics/elish618_init_handoff";
+        assert(existsSync(ksuInitPath), "缺少官方 ksuinit-aarch64: " + ksuInitPath);
+        assert(existsSync(handoffPath), "缺少 LKM init 交接桩（请先运行 ./scripts/build-userspace.sh）: " + handoffPath);
+        rebuildBoot("boot_ksu.img", {
+            sourceName: "boot_noroot.img",
+            bootImage: ksuImage,
+            overrides: ksuOverrides,
+            ksu: true,
+            ksuLkm: {modulePath: lkmModulePath, initPath: ksuInitPath, handoffPath},
+            bootCmdline: extraBootCmdline,
+        });
+    } else {
+        assert(ksuImage.includes("KernelSU"), "ELISH_KSU_DIST_DIR/Image 未包含 KernelSU 内核代码");
+        rebuildBoot("boot_ksu.img", {
+            sourceName: "boot_noroot.img",
+            bootImage: ksuImage,
+            overrides: ksuOverrides,
+            ksu: true,
+            bootCmdline: extraBootCmdline,
+        });
+    }
 }
 rebuildVendorBoot();

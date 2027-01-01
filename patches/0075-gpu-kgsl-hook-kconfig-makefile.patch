@@ -1,0 +1,18 @@
+--- a/drivers/video/Kconfig	2026-05-17 23:15:37
++++ b/drivers/video/Kconfig	2026-12-31 23:07:30
+@@ -43,6 +43,8 @@
+ 
+ source "drivers/gpu/drm/Kconfig"
+ 
++source "drivers/gpu/kgsl/Kconfig"
++
+ menu "Frame buffer Devices"
+ source "drivers/video/fbdev/Kconfig"
+ endmenu
+--- a/drivers/gpu/Makefile	2026-05-17 23:15:37
++++ b/drivers/gpu/Makefile	2026-12-31 23:07:30
+@@ -6,3 +6,4 @@
+ obj-$(CONFIG_IMX_IPUV3_CORE)	+= ipu-v3/
+ obj-$(CONFIG_TRACE_GPU_MEM)		+= trace/
+ obj-$(CONFIG_NOVA_CORE)		+= nova-core/
++obj-$(CONFIG_QCOM_KGSL)		+= kgsl/

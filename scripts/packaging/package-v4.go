@@ -17,13 +17,30 @@ import (
 )
 
 const (
-	releaseBase   = "elish-OS4.0.6.0.XPYCNXM-6.18.32-v6"
-	releaseFormal = "elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v6"
+	releaseBase   = "elish-OS4.0.6.0.XPYCNXM-6.18.32-v7"
+	releaseFormal = "elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v7"
 )
 
-// 核对 boot.img / boot_noroot.img 中新增的 FunctionFS USB 规则覆盖与仓库源码一致。
+// 尝试按候选路径列表读取首个存在的 ramdisk 条目（兼容 Magisk overlay.d 与纯净 GKI elish_stage 两种布局）。
+func ramdiskEntryAny(boot string, entries ...string) []byte {
+	var lastErr error
+	for _, entry := range entries {
+		data, err := ramdiskEntryErr(boot, entry)
+		if err == nil && len(data) > 0 {
+			return data
+		}
+		lastErr = err
+	}
+	log.Fatalf("%s 缺少必需条目 %v: %v", boot, entries, lastErr)
+	return nil
+}
+
+// 核对各启动镜像中新增的 FunctionFS USB 规则覆盖与仓库源码一致。
 func checkUsbConfigfsOverlay(boot string, expected []byte) {
-	actual := ramdiskEntry(boot, "overlay.d/system/etc/init/hw/init.usb.configfs.rc")
+	actual := ramdiskEntryAny(boot,
+		"overlay.d/system/etc/init/hw/init.usb.configfs.rc",
+		"elish_stage/init.usb.configfs.rc",
+	)
 	if !bytes.Equal(actual, expected) {
 		log.Fatalf("%s 的 init.usb.configfs.rc 覆盖与仓库不一致", boot)
 	}
@@ -36,42 +53,48 @@ func check(err error) {
 }
 
 // 只读指定的 newc 条目，不能把 ramdisk 中的其他脚本或二进制当成生效配置。
-func ramdiskEntry(boot, entry string) []byte {
+func ramdiskEntryErr(boot, entry string) ([]byte, error) {
 	file, err := os.Open(boot)
-	check(err)
+	if err != nil {
+		return nil, err
+	}
 	defer file.Close()
 	var header [44]byte
-	_, err = io.ReadFull(file, header[:])
-	check(err)
+	if _, err := io.ReadFull(file, header[:]); err != nil {
+		return nil, err
+	}
 	var start, size int64
 	switch string(header[:8]) {
 	case "ANDROID!":
 		if binary.LittleEndian.Uint32(header[40:]) != 3 {
-			log.Fatal("仅支持 boot v3")
+			return nil, fmt.Errorf("仅支持 boot v3")
 		}
 		kernel := int64(binary.LittleEndian.Uint32(header[8:]))
 		start = 4096 + (kernel+4095)/4096*4096
 		size = int64(binary.LittleEndian.Uint32(header[12:]))
 	case "VNDRBOOT":
 		if binary.LittleEndian.Uint32(header[8:]) != 3 || binary.LittleEndian.Uint32(header[12:]) != 4096 {
-			log.Fatal("仅支持 4096 字节页的 vendor_boot v3")
+			return nil, fmt.Errorf("仅支持 4096 字节页的 vendor_boot v3")
 		}
 		start = 4096
 		size = int64(binary.LittleEndian.Uint32(header[24:]))
 	default:
-		log.Fatalf("不是 Android 启动镜像：%s", boot)
+		return nil, fmt.Errorf("不是 Android 启动镜像：%s", boot)
 	}
 	command := exec.Command("bsdtar", "-xOf", "-", entry)
 	command.Stdin = io.NewSectionReader(file, start, size)
-	command.Stderr = os.Stderr
-	data, err := command.Output()
+	return command.Output()
+}
+
+func ramdiskEntry(boot, entry string) []byte {
+	data, err := ramdiskEntryErr(boot, entry)
 	check(err)
 	return data
 }
 
-// 从实际要分发的两份 boot 读取标记，避免拿旧镜像搭配新版升级检查。
+// 从实际要分发的各份 boot 读取标记，避免拿旧镜像搭配新版升级检查。
 func checkUpgradeTarget(boot string, script []byte) {
-	init := ramdiskEntry(boot, "overlay.d/init.elish618.rc")
+	init := ramdiskEntryAny(boot, "overlay.d/init.elish618.rc", "elish_stage/init.elish618.rc")
 	// 档案标签一致仍可能误入软件认证模板。两种启动镜像必须与来源检查使用相同的原厂入口。
 	if regexp.MustCompile(`(?m)^[ \t]*(service|start)[ \t]+elish618_(gatekeeper|keymint)\b`).Match(init) {
 		log.Fatalf("%s 混入软件认证服务", boot)

@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * 小米平板 5 Pro (elish) DPU6 DSPP 1D LUT 时钟补齐：
+ * 主线 sm8250.dtsi 未把 DISP_CC_MDSS_MDP_LUT_CLK 挂进 &mdss_mdp，
+ * 接入后由 dpu_dev_probe 的 devm_clk_bulk_get_all() 随显示核心同步启停，
+ * 保证 DSPP IGC/GC 1D LUT RAM 写入期间时钟常开且息屏自动门控。
+ */
+
+&mdss_mdp {
+	clocks = <&dispcc DISP_CC_MDSS_AHB_CLK>,
+		 <&gcc GCC_DISP_HF_AXI_CLK>,
+		 <&dispcc DISP_CC_MDSS_MDP_CLK>,
+		 <&dispcc DISP_CC_MDSS_VSYNC_CLK>,
+		 <&dispcc DISP_CC_MDSS_MDP_LUT_CLK>;
+	clock-names = "iface", "bus", "core", "vsync", "lut";
+};

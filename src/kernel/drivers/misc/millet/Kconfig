@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MILLET
+	bool "Xiaomi millet netlink scheduler hooks (elish)"
+	depends on NET
+	help
+	  Xiaomi's userspace millet_monitor talks to this driver over generic
+	  netlink protocol 29 (NETLINK_MILLET) to report freezer and binder
+	  activity. Ported from the elish downstream kernel.

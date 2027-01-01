@@ -40,4 +40,6 @@ qcom_ice-objs			+= ice.o
 obj-$(CONFIG_QCOM_INLINE_CRYPTO_ENGINE)	+= qcom_ice.o
 obj-$(CONFIG_QCOM_PBS) +=	qcom-pbs.o
 obj-$(CONFIG_QCOM_UBWC_CONFIG) += ubwc_config.o
-obj-$(CONFIG_OF_OVERLAY) += elish-refgen.o elish-refgen-legacy.dtbo.o
+obj-$(CONFIG_OF_OVERLAY) += elish-refgen.o elish-refgen-legacy.dtbo.o \
+			    elish-icp-legacy.dtbo.o elish-depth-legacy.dtbo.o \
+			    elish-display-legacy.dtbo.o elish-pen-legacy.dtbo.o

@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
 
@@ -373,6 +374,8 @@ static void on_destroy(void* userData) { (void)userData; }
 
 int main(void) {
     ALOGI("starting elish618 AIDL IAllocator V2 service");
+    /* 提高 gralloc 分配进程调度优先级，消除浏览器/WebView 连续纹理分配被普通线程抢占造成的卡顿 */
+    (void)setpriority(PRIO_PROCESS, 0, -8);
 
     g_heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
     if (g_heap_fd < 0) {
@@ -388,7 +391,7 @@ int main(void) {
         usleep(100000);
     }
 
-    ABinderProcess_setThreadPoolMaxThreadCount(4);
+    ABinderProcess_setThreadPoolMaxThreadCount(6);
     ABinderProcess_startThreadPool();
 
     AIBinder_Class* clazz = AIBinder_Class_define(kDescriptor, on_create, on_destroy, on_transact);

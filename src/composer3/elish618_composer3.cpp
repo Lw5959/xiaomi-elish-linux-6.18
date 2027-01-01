@@ -100,7 +100,9 @@ public:
     }
 
     ndk::ScopedAStatus createLayer(int64_t display, int32_t bufferSlotCount, int64_t* out) override {
-        if (display != kPrimaryDisplayId) return err_status(comp3::IComposerClient::EX_BAD_DISPLAY);
+        if (display != kPrimaryDisplayId && !(display == kVirtualDisplayId && g_drm.wb_active)) {
+            return err_status(comp3::IComposerClient::EX_BAD_DISPLAY);
+        }
         std::lock_guard<std::mutex> lk(state_mtx_);
         int64_t id = next_layer_id_++;
         LayerState ls {};
@@ -108,35 +110,72 @@ public:
         if (bufferSlotCount > 0 && bufferSlotCount <= 64) {
             ls.buffer_slots.resize((size_t)bufferSlotCount);
         }
-        layers_.emplace(id, std::move(ls));
+        if (display == kVirtualDisplayId) {
+            wb_layers_.emplace(id, std::move(ls));
+        } else {
+            layers_.emplace(id, std::move(ls));
+        }
         *out = id;
         return ndk::ScopedAStatus::ok();
     }
 
     ndk::ScopedAStatus destroyLayer(int64_t display, int64_t layer) override {
-        if (display != kPrimaryDisplayId) return err_status(comp3::IComposerClient::EX_BAD_DISPLAY);
+        if (display != kPrimaryDisplayId && display != kVirtualDisplayId) {
+            return err_status(comp3::IComposerClient::EX_BAD_DISPLAY);
+        }
         std::lock_guard<std::mutex> lk(state_mtx_);
-        auto it = layers_.find(layer);
-        if (it != layers_.end()) {
+        auto& map = (display == kVirtualDisplayId) ? wb_layers_ : layers_;
+        auto it = map.find(layer);
+        if (it != map.end()) {
             std::lock_guard<std::mutex> dlk(g_drm.drm_mtx);
             for (auto& fb : it->second.buffer_slots) {
                 g_drm.retire_or_destroy_fb_unlocked(fb);
             }
-            layers_.erase(it);
+            map.erase(it);
             g_drm.flush_retired_unlocked();
         }
         return ndk::ScopedAStatus::ok();
     }
 
-    ndk::ScopedAStatus createVirtualDisplay(int32_t, int32_t, gcomm::PixelFormat, int32_t,
-                                            comp3::VirtualDisplay*) override {
-        return err_status(comp3::IComposerClient::EX_UNSUPPORTED);
+    ndk::ScopedAStatus createVirtualDisplay(int32_t width, int32_t height,
+                                            gcomm::PixelFormat formatHint,
+                                            int32_t outputBufferSlotCount,
+                                            comp3::VirtualDisplay* out) override {
+        (void)outputBufferSlotCount;
+        std::lock_guard<std::mutex> slk(state_mtx_);
+        std::lock_guard<std::mutex> dlk(g_drm.drm_mtx);
+        if (!g_drm.wb_supported || g_drm.wb_active) {
+            return err_status(comp3::IComposerClient::EX_NO_RESOURCES);
+        }
+        if (!g_drm.setup_writeback_unlocked(width, height)) {
+            return err_status(comp3::IComposerClient::EX_NO_RESOURCES);
+        }
+        wb_last_ct_slot_ = -1;
+        wb_last_ct_fence_.set(-1);
+        wb_out_fence_.set(-1);
+        out->display = kVirtualDisplayId;
+        out->format = (formatHint == gcomm::PixelFormat::UNSPECIFIED)
+            ? gcomm::PixelFormat::RGBA_8888 : formatHint;
+        return ndk::ScopedAStatus::ok();
     }
-    ndk::ScopedAStatus destroyVirtualDisplay(int64_t) override {
-        return err_status(comp3::IComposerClient::EX_BAD_DISPLAY);
+    ndk::ScopedAStatus destroyVirtualDisplay(int64_t display) override {
+        if (display != kVirtualDisplayId) {
+            return err_status(comp3::IComposerClient::EX_BAD_DISPLAY);
+        }
+        std::lock_guard<std::mutex> slk(state_mtx_);
+        std::lock_guard<std::mutex> dlk(g_drm.drm_mtx);
+        for (auto& kv : wb_layers_) {
+            for (auto& fb : kv.second.buffer_slots) g_drm.destroy_fb_unlocked(fb);
+        }
+        wb_layers_.clear();
+        wb_last_ct_slot_ = -1;
+        wb_last_ct_fence_.set(-1);
+        wb_out_fence_.set(-1);
+        g_drm.teardown_writeback_unlocked();
+        return ndk::ScopedAStatus::ok();
     }
     ndk::ScopedAStatus getMaxVirtualDisplayCount(int32_t* out) override {
-        *out = 0;
+        *out = g_drm.wb_supported ? 1 : 0;
         return ndk::ScopedAStatus::ok();
     }
     ndk::ScopedAStatus getDisplayName(int64_t display, std::string* out) override {
@@ -208,7 +247,18 @@ public:
     }
     ndk::ScopedAStatus getColorModes(int64_t display, std::vector<comp3::ColorMode>* out) override {
         if (display != kPrimaryDisplayId) return err_status(comp3::IComposerClient::EX_BAD_DISPLAY);
-        *out = { comp3::ColorMode::NATIVE };
+        /* DPU6 DSPP 完整支持 IGC(256) + PCC(CTM) + GC(1024) 线性光三段硬件校色时，
+         * 向系统开放 NATIVE / SRGB / DISPLAY_P3；若被 persist.elish618.qdcm=off 关闭则退回纯 NATIVE。 */
+        if (!g_drm.qdcm_disabled_ && g_drm.prop_crtc_ctm != 0 &&
+            g_drm.prop_crtc_degamma_lut != 0 && g_drm.prop_crtc_gamma_lut != 0) {
+            *out = {
+                comp3::ColorMode::NATIVE,
+                comp3::ColorMode::SRGB,
+                comp3::ColorMode::DISPLAY_P3,
+            };
+        } else {
+            *out = { comp3::ColorMode::NATIVE };
+        }
         return ndk::ScopedAStatus::ok();
     }
     ndk::ScopedAStatus getRenderIntents(int64_t display, comp3::ColorMode,
@@ -217,8 +267,15 @@ public:
         *out = { comp3::RenderIntent::COLORIMETRIC };
         return ndk::ScopedAStatus::ok();
     }
-    ndk::ScopedAStatus setColorMode(int64_t display, comp3::ColorMode, comp3::RenderIntent) override {
+    ndk::ScopedAStatus setColorMode(int64_t display, comp3::ColorMode mode, comp3::RenderIntent) override {
         if (display != kPrimaryDisplayId) return err_status(comp3::IComposerClient::EX_BAD_DISPLAY);
+        if (g_drm.prop_crtc_ctm != 0) {
+            std::lock_guard<std::mutex> dlk(g_drm.drm_mtx);
+            elish_qdcm::PanelProfile prof = elish_qdcm::PanelProfile::NATIVE;
+            if (mode == comp3::ColorMode::SRGB) prof = elish_qdcm::PanelProfile::SRGB;
+            else if (mode == comp3::ColorMode::DISPLAY_P3) prof = elish_qdcm::PanelProfile::DISPLAY_P3;
+            g_drm.set_color_profile_unlocked(prof);
+        }
         return ndk::ScopedAStatus::ok();
     }
     ndk::ScopedAStatus getHdrCapabilities(int64_t display, comp3::HdrCapabilities* out) override {
@@ -281,10 +338,13 @@ public:
     ndk::ScopedAStatus setAutoLowLatencyMode(int64_t, bool) override { return err_status(comp3::IComposerClient::EX_UNSUPPORTED); }
 
     ndk::ScopedAStatus setClientTargetSlotCount(int64_t display, int32_t count) override {
-        if (display != kPrimaryDisplayId) return err_status(comp3::IComposerClient::EX_BAD_DISPLAY);
+        if (display != kPrimaryDisplayId && display != kVirtualDisplayId) {
+            return err_status(comp3::IComposerClient::EX_BAD_DISPLAY);
+        }
         std::lock_guard<std::mutex> lk(g_drm.drm_mtx);
-        if (count > 0 && count <= 64 && (size_t)count > g_drm.slots.size()) {
-            g_drm.slots.resize((size_t)count);
+        auto& slots = (display == kVirtualDisplayId) ? g_drm.wb_slots : g_drm.slots;
+        if (count > 0 && count <= 64 && (size_t)count > slots.size()) {
+            slots.resize((size_t)count);
         }
         return ndk::ScopedAStatus::ok();
     }
@@ -359,13 +419,22 @@ public:
 
         for (size_t idx = 0; idx < commands.size(); idx++) {
             const auto& cmd = commands[idx];
+            if (cmd.display == kVirtualDisplayId && g_drm.wb_active) {
+                execute_virtual_command(idx, cmd, results);
+                continue;
+            }
             if (cmd.display != kPrimaryDisplayId) {
                 comp3::CommandError err { (int32_t)idx, comp3::IComposerClient::EX_BAD_DISPLAY };
                 results->push_back(comp3::CommandResultPayload::make<comp3::CommandResultPayload::error>(err));
                 continue;
             }
             if (cmd.colorTransformMatrix.has_value()) {
-                display_has_color_transform_ = !is_identity_color_matrix(*cmd.colorTransformMatrix);
+                const bool is_id = is_identity_color_matrix(*cmd.colorTransformMatrix);
+                std::lock_guard<std::mutex> dlk(g_drm.drm_mtx);
+                const bool hw_ok = (cmd.colorTransformMatrix->size() == 16) &&
+                                   g_drm.set_android_color_transform_unlocked(
+                                       cmd.colorTransformMatrix->data(), is_id);
+                display_has_color_transform_ = !is_id && !hw_ok;
             }
             for (const auto& lcmd : cmd.layers) {
                 if (lcmd.layerLifecycleBatchCommandType == comp3::LayerLifecycleBatchCommandType::CREATE) {
@@ -649,6 +718,23 @@ private:
         size_t first_client = ordered.size();
         size_t last_client = 0;
         for (size_t i = 0; i < ordered.size(); i++) {
+            /* HyperOS 锁屏/息屏渐暗动画（ScreenFadeAnim，fadeType=257）会在顶层挂载无缓冲的全屏
+             * SOLID_COLOR / CLIENT 图层（forceClientComposition=true, buffer=0x0），其 RenderEngine
+             * 着色器需要读取下方全部桌面图层一起平滑渐暗；若走 MIXED 把底层放进硬件平面会导致闪烁，
+             * 直接回退 CLIENT_ONLY 即可丝滑渐暗且不影响常规桌面/应用/游戏的硬件多平面叠加。 */
+            const bool is_bufferless =
+                (ordered[i]->active_slot < 0 ||
+                 (size_t)ordered[i]->active_slot >= ordered[i]->buffer_slots.size() ||
+                 ordered[i]->buffer_slots[ordered[i]->active_slot].fb_id == 0);
+            if (i > 0 && is_bufferless &&
+                (ordered[i]->requested_comp == comp3::Composition::SOLID_COLOR ||
+                 ordered[i]->requested_comp == comp3::Composition::CLIENT)) {
+                const int32_t dw = ordered[i]->display_frame.right - ordered[i]->display_frame.left;
+                const int32_t dh = ordered[i]->display_frame.bottom - ordered[i]->display_frame.top;
+                if ((int64_t)dw * (int64_t)dh >= ((int64_t)g_drm.width * (int64_t)g_drm.height) / 2) {
+                    return CompPlan::CLIENT_ONLY;
+                }
+            }
             can_dev[i] = build_single_plane_layer(*ordered[i], (uint32_t)i, &single_planes[i]);
             if (!can_dev[i]) {
                 if (first_client == ordered.size()) first_client = i;
@@ -657,7 +743,7 @@ private:
         }
 
         std::lock_guard<std::mutex> dlk(g_drm.drm_mtx);
-        const size_t max_planes = g_drm.planes.size();
+        const size_t max_planes = g_drm.primary_plane_limit_unlocked();
         if (first_client == ordered.size() && ordered.size() <= max_planes) {
             if (g_drm.test_planes_unlocked(single_planes)) {
                 *out_planes = std::move(single_planes);
@@ -881,6 +967,96 @@ private:
         }
     }
 
+    void execute_virtual_command(size_t idx, const comp3::DisplayCommand& cmd,
+                                 std::vector<comp3::CommandResultPayload>* results) {
+        (void)idx;
+        for (const auto& lcmd : cmd.layers) {
+            if (lcmd.layerLifecycleBatchCommandType == comp3::LayerLifecycleBatchCommandType::CREATE) {
+                LayerState ls {};
+                ls.id = lcmd.layer;
+                wb_layers_[lcmd.layer] = std::move(ls);
+            } else if (lcmd.layerLifecycleBatchCommandType == comp3::LayerLifecycleBatchCommandType::DESTROY) {
+                wb_layers_.erase(lcmd.layer);
+                continue;
+            }
+            auto it = wb_layers_.find(lcmd.layer);
+            if (it == wb_layers_.end()) {
+                LayerState ls {};
+                ls.id = lcmd.layer;
+                it = wb_layers_.emplace(lcmd.layer, std::move(ls)).first;
+            }
+            if (lcmd.composition.has_value()) {
+                it->second.requested_comp = lcmd.composition->composition;
+            }
+        }
+        if (cmd.clientTarget.has_value()) {
+            const auto& ct = *cmd.clientTarget;
+            std::lock_guard<std::mutex> dlk(g_drm.drm_mtx);
+            const int fence = ct.buffer.fence.get();
+            wb_last_ct_fence_.set(fence >= 0 ? dup(fence) : -1);
+            if (ct.buffer.slot >= 0 && ct.buffer.slot < 64) {
+                if ((size_t)ct.buffer.slot >= g_drm.wb_slots.size()) {
+                    g_drm.wb_slots.resize((size_t)ct.buffer.slot + 1);
+                }
+                if (ct.buffer.handle.has_value()) {
+                    DrmFb fb {};
+                    if (g_drm.create_fb_unlocked(*ct.buffer.handle, false, &fb)) {
+                        g_drm.destroy_fb_unlocked(g_drm.wb_slots[ct.buffer.slot]);
+                        g_drm.wb_slots[ct.buffer.slot] = fb;
+                    }
+                }
+                wb_last_ct_slot_ = ct.buffer.slot;
+            }
+        }
+        if (cmd.virtualDisplayOutputBuffer.has_value()) {
+            const auto& ob = *cmd.virtualDisplayOutputBuffer;
+            std::lock_guard<std::mutex> dlk(g_drm.drm_mtx);
+            const int fence = ob.fence.get();
+            wb_out_fence_.set(fence >= 0 ? dup(fence) : -1);
+            if (ob.handle.has_value()) {
+                DrmFb fb {};
+                if (g_drm.create_fb_unlocked(*ob.handle, true, &fb)) {
+                    g_drm.destroy_fb_unlocked(g_drm.wb_out_fb);
+                    g_drm.wb_out_fb = fb;
+                }
+            }
+        }
+        if (cmd.validateDisplay || cmd.presentOrValidateDisplay) {
+            comp3::ChangedCompositionTypes changed {};
+            changed.display = kVirtualDisplayId;
+            for (auto& kv : wb_layers_) {
+                kv.second.validated_comp = comp3::Composition::CLIENT;
+                if (kv.second.requested_comp != comp3::Composition::CLIENT) {
+                    changed.layers.push_back(comp3::ChangedCompositionLayer { kv.first, comp3::Composition::CLIENT });
+                }
+            }
+            if (cmd.presentOrValidateDisplay) {
+                comp3::PresentOrValidate pov { kVirtualDisplayId, comp3::PresentOrValidate::Result::Validated };
+                results->push_back(comp3::CommandResultPayload::make<comp3::CommandResultPayload::presentOrValidateResult>(pov));
+            }
+            if (!changed.layers.empty()) {
+                results->push_back(comp3::CommandResultPayload::make<comp3::CommandResultPayload::changedCompositionTypes>(std::move(changed)));
+            }
+        }
+        if (cmd.presentDisplay) {
+            std::lock_guard<std::mutex> dlk(g_drm.drm_mtx);
+            if (wb_last_ct_slot_ >= 0 && (size_t)wb_last_ct_slot_ < g_drm.wb_slots.size() &&
+                g_drm.wb_slots[wb_last_ct_slot_].fb_id != 0 && g_drm.wb_out_fb.fb_id != 0) {
+                int pf_fd = g_drm.present_writeback_unlocked(
+                    g_drm.wb_slots[wb_last_ct_slot_], wb_last_ct_fence_.get(),
+                    g_drm.wb_out_fb, wb_out_fence_.get());
+                wb_last_ct_fence_.set(-1);
+                wb_out_fence_.set(-1);
+                if (pf_fd >= 0) {
+                    comp3::PresentFence pf {};
+                    pf.display = kVirtualDisplayId;
+                    pf.fence.set(pf_fd);
+                    results->push_back(comp3::CommandResultPayload::make<comp3::CommandResultPayload::presentFence>(std::move(pf)));
+                }
+            }
+        }
+    }
+
     int present_client_target() {
         if (last_ct_slot_ < 0) return -1;
         std::lock_guard<std::mutex> lk(g_drm.drm_mtx);
@@ -966,6 +1142,10 @@ private:
     ndk::ScopedFileDescriptor prev_present_fence_;
     int32_t last_ct_slot_ = -1;
     ndk::ScopedFileDescriptor last_ct_fence_;
+    std::map<int64_t, LayerState> wb_layers_;
+    int32_t wb_last_ct_slot_ = -1;
+    ndk::ScopedFileDescriptor wb_last_ct_fence_;
+    ndk::ScopedFileDescriptor wb_out_fence_;
     std::mutex vsync_mtx_;
     std::condition_variable vsync_cv_;
     bool refresh_requested_ = false;

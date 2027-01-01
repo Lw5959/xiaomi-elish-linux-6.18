@@ -102,7 +102,7 @@ camera_metadata_t *populate_capture_result_metadata(ElishCameraDevice *dev,
         }
     }
 
-    update_contrast_af(dev, res_meta, got_hw_frame, rgb_frame, rgb_w, rgb_h, af_state, lens_state);
+    update_contrast_af(dev, res_meta, got_hw_frame, ts_ns, rgb_frame, rgb_w, rgb_h, af_state, lens_state);
 
     upsert_metadata(res_meta, ACAMERA_SENSOR_TIMESTAMP, &ts_i64, 1);
     upsert_metadata(res_meta, ACAMERA_SENSOR_ROLLING_SHUTTER_SKEW, &skew_ns, 1);
@@ -176,7 +176,8 @@ camera_metadata_t *build_static_characteristics(int cam_id) {
     add_u8(ACAMERA_CONTROL_AWB_AVAILABLE_MODES,
            {ACAMERA_CONTROL_AWB_MODE_OFF, ACAMERA_CONTROL_AWB_MODE_AUTO});
     add_u8(ACAMERA_CONTROL_AWB_LOCK_AVAILABLE, {ACAMERA_CONTROL_AWB_LOCK_AVAILABLE_TRUE});
-    add_i32(ACAMERA_CONTROL_MAX_REGIONS, {0, 0, 0});
+    /* 后置摄像头具备 VCM 反差自动对焦，向 Camera2 开放 1 个 AF 对焦区域以支持点按区域对焦 */
+    add_i32(ACAMERA_CONTROL_MAX_REGIONS, {0, 0, cam_id == 0 ? 1 : 0});
 
     add_i32(ACAMERA_JPEG_AVAILABLE_THUMBNAIL_SIZES, {0, 0, 160, 120, 320, 240});
     add_i32(ELISH_JPEG_MAX_SIZE, {12 * 1024 * 1024});
@@ -284,7 +285,7 @@ camera_metadata_t *build_static_characteristics(int cam_id) {
     add_i32(ELISH_VTAG_ROLE_CAMERA_IDS, {role_id});
     add_u8(ELISH_VTAG_XIAOMI_VIDEO_STAB, {0});
 
-    const std::vector<int32_t> req_keys = {
+    std::vector<int32_t> req_keys = {
         ACAMERA_COLOR_CORRECTION_ABERRATION_MODE,
         ACAMERA_CONTROL_AE_ANTIBANDING_MODE,
         ACAMERA_CONTROL_AE_EXPOSURE_COMPENSATION,
@@ -315,6 +316,9 @@ camera_metadata_t *build_static_characteristics(int cam_id) {
         (int32_t)ELISH_VTAG_XIAOMI_ASD_ENABLED,
         (int32_t)ELISH_VTAG_XIAOMI_HDR_ENABLED,
     };
+    if (cam_id == 0) {
+        req_keys.push_back(ACAMERA_CONTROL_AF_REGIONS);
+    }
     std::vector<int32_t> res_keys = req_keys;
     res_keys.insert(res_keys.end(), {
         ACAMERA_CONTROL_AE_STATE,
@@ -333,6 +337,7 @@ camera_metadata_t *build_static_characteristics(int cam_id) {
         ACAMERA_LENS_FACING,
         ACAMERA_SENSOR_ORIENTATION,
         ACAMERA_FLASH_INFO_AVAILABLE,
+        ACAMERA_CONTROL_MAX_REGIONS,
         ACAMERA_REQUEST_AVAILABLE_CAPABILITIES,
         ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS,
         ACAMERA_SENSOR_INFO_ACTIVE_ARRAY_SIZE,
@@ -386,6 +391,9 @@ camera_metadata_t *build_default_request(int cam_id, int template_type) {
         : ACAMERA_CONTROL_AF_MODE_OFF;
     add_u8(ACAMERA_CONTROL_AF_MODE, af_mode);
     add_u8(ACAMERA_CONTROL_AF_TRIGGER, ACAMERA_CONTROL_AF_TRIGGER_IDLE);
+    if (cam_id == 0) {
+        add_i32(ACAMERA_CONTROL_AF_REGIONS, {0, 0, 0, 0, 0});
+    }
 
     add_u8(ACAMERA_CONTROL_AWB_MODE, ACAMERA_CONTROL_AWB_MODE_AUTO);
     add_u8(ACAMERA_CONTROL_AWB_LOCK, ACAMERA_CONTROL_AWB_LOCK_OFF);

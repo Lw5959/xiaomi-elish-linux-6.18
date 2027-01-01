@@ -25,6 +25,15 @@ layout(std430, binding = 2) buffer StatsOutput {
     uint stats[8];
 };
 
+/* 与 camera_chromatix_elish.h 中 GpuIspCalibBlock (3856B) 严格对齐的原厂 Chromatix 实时标定块 */
+layout(std430, binding = 3) readonly buffer CalibInput {
+    vec4 ccm_row0;         /* xyz = CCM 行 0, w = gamma_blend */
+    vec4 ccm_row1;         /* xyz = CCM 行 1, w = lsc_enable (1=原厂17x13网格, 0=径向旧版) */
+    vec4 ccm_row2;         /* xyz = CCM 行 2, w = cct */
+    vec4 gamma_lut[17];    /* 65 点原厂 Gamma16 曲线 (0..64 有效) */
+    vec4 lsc_rgb[221];     /* 17x13 网格: .xyz = (R, G, B) 暗角与色差增益 */
+} calib;
+
 layout(push_constant) uniform IspPass1Params {
     uint raw_w;
     uint raw_h;
@@ -81,6 +90,31 @@ vec3 linear_to_srgb(vec3 c) {
     vec3 low = c * 12.92;
     vec3 high = 1.055 * pow(max(c, vec3(0.0031308)), vec3(1.0 / 2.2)) - 0.055;
     return mix(low, high, step(vec3(0.0031308), c));
+}
+
+float eval_gamma16_ch(float x) {
+    float f = clamp(x, 0.0, 1.0) * 64.0;
+    uint i0 = min(uint(f), 63u);
+    uint i1 = i0 + 1u;
+    float t = f - float(i0);
+    float y0 = calib.gamma_lut[i0 >> 2u][i0 & 3u];
+    float y1 = calib.gamma_lut[i1 >> 2u][i1 & 3u];
+    return mix(y0, y1, t);
+}
+
+vec3 sample_lsc_rgb(float u, float v) {
+    float fx = clamp(u, 0.0, 1.0) * 16.0;
+    float fy = clamp(v, 0.0, 1.0) * 12.0;
+    int x0 = min(int(fx), 15);
+    int y0 = min(int(fy), 11);
+    float tx = fx - float(x0);
+    float ty = fy - float(y0);
+    int i00 = y0 * 17 + x0;
+    vec3 c00 = calib.lsc_rgb[i00].xyz;
+    vec3 c10 = calib.lsc_rgb[i00 + 1].xyz;
+    vec3 c01 = calib.lsc_rgb[i00 + 17].xyz;
+    vec3 c11 = calib.lsc_rgb[i00 + 18].xyz;
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
 }
 
 /* 5x5 Malvar-He-Cutler 高质量边缘自适应 Bayer 去马赛克 */
@@ -171,23 +205,33 @@ void main() {
         float inv_range = 1.0 / max(1.0, 1023.0 - pc.black_level);
         vec3 rgb = lin10 * inv_range;
 
-        /* 径向镜头阴影校正 (LSC)：温和补偿边缘暗角而不放大极限四角噪声 */
-        vec2 nuv = (vec2(float(gx) + 0.5, float(gy) + 0.5) / vec2(float(pc.out_w), float(pc.out_h))) * 2.0 - 1.0;
-        float r2 = dot(nuv, nuv);
-        float lsc = 1.0 + pc.lsc_k1 * r2 + pc.lsc_k2 * r2 * r2;
-        rgb *= lsc;
+        /* 镜头阴影校正 (LSC)：优先使用原厂 17x13x3 分通道色差+亮度网格，回退模式使用旧径向公式 */
+        vec2 uv = (vec2(float(gx) + 0.5, float(gy) + 0.5)) / vec2(float(pc.out_w), float(pc.out_h));
+        if (calib.ccm_row1.w > 0.5) {
+            rgb *= sample_lsc_rgb(uv.x, uv.y);
+        } else {
+            vec2 nuv = uv * 2.0 - 1.0;
+            float r2 = dot(nuv, nuv);
+            float lsc = 1.0 + pc.lsc_k1 * r2 + pc.lsc_k2 * r2 * r2;
+            rgb *= lsc;
+        }
 
         /* 先完整施加白平衡增益，过曝高光的保色去饱和交由 CCM 后的 soft_highlight_rolloff 处理 */
         rgb *= vec3(pc.r_gain, 1.0, pc.b_gain);
 
-        /* 3x3 传感器到 sRGB 色彩校正矩阵 (行和严格为 1.0，保持中性灰白平衡) */
+        /* 原厂多色温插值 3x3 色彩校正矩阵（由主机按实时 CCT 下发至 CalibInput） */
         vec3 ccm;
-        ccm.r = ( 346.0 * rgb.r -  66.0 * rgb.g -  24.0 * rgb.b) * (1.0 / 256.0);
-        ccm.g = ( -38.0 * rgb.r + 332.0 * rgb.g -  38.0 * rgb.b) * (1.0 / 256.0);
-        ccm.b = ( -18.0 * rgb.r -  74.0 * rgb.g + 348.0 * rgb.b) * (1.0 / 256.0);
+        ccm.r = dot(calib.ccm_row0.xyz, rgb);
+        ccm.g = dot(calib.ccm_row1.xyz, rgb);
+        ccm.b = dot(calib.ccm_row2.xyz, rgb);
         ccm = max(ccm, vec3(0.0));
 
-        vec3 srgb = linear_to_srgb(soft_highlight_rolloff(ccm));
+        vec3 rolled = soft_highlight_rolloff(ccm);
+        vec3 srgb = linear_to_srgb(rolled);
+        if (calib.ccm_row0.w > 0.001) {
+            vec3 g16 = vec3(eval_gamma16_ch(rolled.r), eval_gamma16_ch(rolled.g), eval_gamma16_ch(rolled.b));
+            srgb = mix(srgb, g16, calib.ccm_row0.w);
+        }
         out_rgba[gy * pc.out_w + gx] = packUnorm4x8(vec4(srgb, 1.0));
     }
 

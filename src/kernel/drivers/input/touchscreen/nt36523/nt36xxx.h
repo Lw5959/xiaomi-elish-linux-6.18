@@ -22,6 +22,8 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/input.h>
+#include <linux/ioctl.h>
+#include <linux/miscdevice.h>
 #include <linux/notifier.h>
 #include <linux/spi/spi.h>
 #include <drm/drm_panel.h>
@@ -44,17 +46,86 @@ enum nvt_mode {
 	NVT_GESTURE,
 };
 
+/* 小米 /dev/xiaomi-touch 原厂 UAPI 定义（核对自 elish-r-oss xiaomi_touch.h） */
+#define XIAOMI_TOUCH_DEVICE_NAME	"xiaomi-touch"
+#define XIAOMI_TOUCH_VALUE_TYPES	6
+#define XIAOMI_TOUCH_MAX_BUF		256
+
+enum xiaomi_touch_cmd {
+	XIAOMI_TOUCH_SET_CUR_VALUE = 0,
+	XIAOMI_TOUCH_GET_CUR_VALUE = 1,
+	XIAOMI_TOUCH_GET_DEF_VALUE = 2,
+	XIAOMI_TOUCH_GET_MIN_VALUE = 3,
+	XIAOMI_TOUCH_GET_MAX_VALUE = 4,
+	XIAOMI_TOUCH_GET_MODE_VALUE = 5,
+	XIAOMI_TOUCH_RESET_MODE = 6,
+	XIAOMI_TOUCH_SET_LONG_VALUE = 7,
+};
+
+enum xiaomi_touch_mode {
+	TOUCH_GAME_MODE = 0,
+	TOUCH_ACTIVE_MODE = 1,
+	TOUCH_UP_THRESHOLD = 2,
+	TOUCH_TOLERANCE = 3,
+	TOUCH_AIM_SENSITIVITY = 4,
+	TOUCH_TAP_STABILITY = 5,
+	TOUCH_EXPERT_MODE = 6,
+	TOUCH_EDGE_FILTER = 7,
+	TOUCH_PANEL_ORIENTATION = 8,
+	TOUCH_REPORT_RATE = 9,
+	TOUCH_FOD_ENABLE = 10,
+	TOUCH_AOD_ENABLE = 11,
+	TOUCH_RESIST_RF = 12,
+	TOUCH_IDLE_TIME = 13,
+	TOUCH_DOUBLETAP_MODE = 14,
+	TOUCH_GRIP_MODE = 15,
+	TOUCH_FODICON_ENABLE = 16,
+	TOUCH_NONUI_MODE = 17,
+	TOUCH_DEBUG_LEVEL = 18,
+	TOUCH_POWER_STATUS = 19,
+	TOUCH_PEN_ENABLE = 20,
+	TOUCH_MODE_NUM = 21,
+};
+
+/* NT36523 原厂主机特征命令码（核对自 elish-r-oss nt36xxx.c） */
+#define NVT_HOST_CMD_ENTER_GESTURE	0x13
+#define NVT_HOST_CMD_CHARGER_OFF	0x51
+#define NVT_HOST_CMD_CHARGER_ON		0x53
+#define NVT_HOST_CMD_TAP_STABILITY	0x70
+#define NVT_HOST_CMD_UP_THRESHOLD	0x71
+#define NVT_HOST_CMD_EDGE_FILTER	0x72
+#define NVT_HOST_CMD_RESIST_RF_ON	0x75
+#define NVT_HOST_CMD_RESIST_RF_OFF	0x76
+#define NVT_HOST_CMD_TOLERANCE		0x78
+#define NVT_HOST_CMD_AIM_SENSITIVITY	0x79
+#define NVT_HOST_CMD_GAME_MODE		0x7a
+#define NVT_HOST_CMD_PEN_DISABLE	0x7b
+#define NVT_HOST_CMD_ORIENT_0_180	0xba
+#define NVT_HOST_CMD_ORIENT_270		0xbb
+#define NVT_HOST_CMD_ORIENT_90		0xbc
+
+#define NVT_ORIENT_DEGREE_0		0
+#define NVT_ORIENT_DEGREE_90		1
+#define NVT_ORIENT_DEGREE_180		2
+#define NVT_ORIENT_DEGREE_270		3
+
 struct nvt_ts_data {
 	struct spi_device *client;
 	struct input_dev *input_dev;
 	struct input_dev *pen_input_dev;
 	struct notifier_block pen_notifier;
 	bool pen_docked;
+	bool pen_user_disabled;
 	bool usb_charging;
 	struct work_struct charger_work;
+	struct work_struct touchfeature_work;
 	struct drm_panel_follower display;
 	struct work_struct resume_work;
 	struct mutex lock;
+	struct mutex mi_lock;
+	struct miscdevice mi_misc;
+	bool mi_misc_registered;
+	int touch_mode[TOUCH_MODE_NUM][XIAOMI_TOUCH_VALUE_TYPES];
 	struct completion pm_resume_done;
 	enum nvt_mode mode;
 	bool removing;

@@ -152,14 +152,44 @@ echo "==> 图形缓冲区分配与 A/B 槽位控制服务"
   -lbinder_ndk -llog -ldl -lc \
   -o "${GFX_OUT}/elish618_bootctrl"
 
-echo "==> 主线温区只读上报服务"
+echo "==> 主线温区、电源、显存统计、DisplayFeature 与 hostapd 垫片"
 "${CLANGXX64}" -std=c++20 -O2 -fPIE -pie -static-libstdc++ -Wl,-s \
   -Isrc/aidl/include src/thermal/elish618_thermal.cpp \
   -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined -lbinder_ndk -llog \
   -o "${GFX_OUT}/elish618_thermal"
 
-echo "==> 息屏无线服务事件等待工具"
+"${CLANG64}" -O2 -fPIE -pie -Wall -Wextra -Werror -Wl,-s \
+  src/power/elish618_power.c \
+  -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined -lbinder_ndk -llog -lc \
+  -o "${GFX_OUT}/elish618_power"
+
+"${CLANG64}" -O2 -fPIE -pie -Wall -Wextra -Werror -Wl,-s \
+  src/memtrack/elish618_memtrack.c \
+  -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined -lbinder_ndk -llog -lc \
+  -o "${GFX_OUT}/elish618_memtrack"
+
+"${CLANGXX64}" -std=c++20 -O2 -fPIC -shared -static-libstdc++ -Wall -Wextra -Werror \
+  -Isrc/composer3 \
+  -Wl,-soname,displayfeature.default.so \
+  src/displayfeature/elish618_displayfeature.cpp \
+  -llog -lm -lc \
+  -o "${GFX_OUT}/lib64/displayfeature.default.so"
+
+"${CLANG64}" -O2 -fPIC -shared -Wall -Wextra -Werror \
+  -Wl,-soname,libelish618_hostapd_shim.so \
+  src/wifi/elish618_hostapd_shim.c \
+  -llog -ldl -lc \
+  -o "${GFX_OUT}/lib64/libelish618_hostapd_shim.so"
+
+echo "==> 息屏无线服务事件等待工具、原生 AIDL IWifi 与 LKM init 交接桩"
 "${CLANG64}" -O2 -fPIE -pie -Wl,-s src/wifi/elish618_wait_wifi.c -o "${GFX_OUT}/elish618_wait_wifi"
+"${CLANG64}" -O2 -fPIE -pie -Wall -Wextra -Werror \
+  src/wifi/elish618_wifi.c \
+  -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined \
+  -lbinder_ndk -llog -lc \
+  -o "${GFX_OUT}/elish618_wifi"
+"${CLANG64}" -Os -static -Wall -Wextra -Werror -Wl,-s \
+  src/ksuinit/elish618_init_handoff.c -o "${GFX_OUT}/elish618_init_handoff"
 
 echo "==> Composer3 显示服务"
 "${CLANGXX64}" -std=c++20 -O2 -fPIE -pie -static-libstdc++ \
@@ -175,7 +205,7 @@ echo "==> Composer3 显示服务"
   -lbinder_ndk -llog -lm -ldl -lc \
   -o "${GFX_OUT}/elish618_composer3"
 
-echo "==> Venus V4L2 Codec2 硬件视频解码服务"
+echo "==> Venus V4L2 Codec2 硬件视频编解码服务"
 SWCODEC_LIBS="${SYSROOT_LIBS}/swcodec"
 mkdir -p build/codec2-libcxx
 sed 's/__ndk1/__1/g' "${PREBUILT_DIR}/sysroot/usr/include/c++/v1/__config_site" > build/codec2-libcxx/__config_site
@@ -220,8 +250,8 @@ python3 scripts/patch-libhwui-blur.py \
   -ldl -lc \
   -o "${GFX_OUT}/elish618_gpumem_bpf"
 
-echo "==> 蓝牙服务和传感器 FastRPC"
-"${CLANG64}" -O2 -fPIE -pie \
+echo "==> 蓝牙服务、ITouchFeature 桥接与传感器 FastRPC"
+"${CLANG64}" -O2 -fPIE -pie -Wall -Wextra -Werror \
   src/bluetooth/elish618_bluetooth.c \
   -L"${SYSROOT_LIBS}" -Wl,--allow-shlib-undefined \
   -lbinder_ndk -llog -ldl -lc \
@@ -320,11 +350,14 @@ bash scripts/build-face.sh
 
 chmod +x "${GFX_OUT}/elish618_allocator" \
          "${GFX_OUT}/elish618_bootctrl" \
+         "${GFX_OUT}/elish618_power" \
+         "${GFX_OUT}/elish618_memtrack" \
          "${GFX_OUT}/elish618_composer3" \
          "${GFX_OUT}/elish618_codec2" \
          "${GFX_OUT}/elish618_gatekeeper" \
          "${GFX_OUT}/elish618_gpumem_bpf" \
          "${GFX_OUT}/elish618_bluetooth" \
+         "${GFX_OUT}/elish618_wifi" \
          "${GFX_OUT}/elish618_hexagonrpcd" \
          build/elish618_keymint
 

@@ -60,9 +60,9 @@ if [ ! -s /dev/elish618_ov/elish_common.prop ]; then
     'debug.sf.late.sf.duration=5500000' \
     'debug.sf.early.sf.duration=6500000' \
     'debug.sf.earlyGl.sf.duration=7500000' \
-    'debug.sf.late.app.duration=8000000' \
-    'debug.sf.early.app.duration=8000000' \
-    'debug.sf.earlyGl.app.duration=8000000' \
+    'debug.sf.late.app.duration=12500000' \
+    'debug.sf.early.app.duration=12500000' \
+    'debug.sf.earlyGl.app.duration=12500000' \
     'ro.vendor.display.default_fps=120' \
     'ro.vendor.dfps.enable=false' \
     'ro.vendor.smart_dfps.enable=false' \
@@ -104,6 +104,13 @@ if [ ! -s /dev/elish618_ov/elish_common.prop ]; then
     'persist.sys.stability.litescout.enable=false' \
     'persist.sys.stability.scout.check_frozen=false' \
     'persist.sys.sysrqOnAnr_D_state=false' \
+    'ro.lmk.use_minfree_levels=false' \
+    'ro.lmk.psi_complete_stall_ms=700' \
+    'ro.lmk.psi_partial_stall_ms=70' \
+    'ro.lmk.swap_free_low_percentage=10' \
+    'ro.lmk.thrashing_limit=100' \
+    'ro.lmk.thrashing_limit_decay=10' \
+    'ro.lmk.kill_timeout_ms=100' \
     > /dev/elish618_ov/elish_common.prop
 fi
 
@@ -117,8 +124,9 @@ if [ ! -s /dev/elish618_ov/elish_common_n.prop ]; then
     'persist.vendor.video.dfps.level=120' \
     'persist.sys.mimd.reclaim.enable=false' \
     'persist.sys.use_boot_compact=false' \
-    'sys.mem.swappiness_on_launcher=10' \
-    'sys.mem.swappiness_on_start=10' \
+    'persist.sys.perfdebug.monitor.enable=0' \
+    'sys.mem.swappiness_on_launcher=30' \
+    'sys.mem.swappiness_on_start=30' \
     > /dev/elish618_ov/elish_common_n.prop
 fi
 
@@ -151,22 +159,25 @@ elish_memory_props() {
 }
 
 # 平衡 6GB RAM 的透明大页、kswapd 水位与 MGLRU 换页策略：
-# - THP 设为 madvise 且关闭 defrag，避免主线 CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS=y 引发大量 2MB 大页分配、
-#   kcompactd 数 GB 搬移与 allocstall 卡顿，从而消除文件页过度淘汰与重缺页；
-# - swappiness=10（含非冻结 memcg）在 MGLRU 回收权重下优先回收干净文件缓存，避免可用内存仍 >2GB 时
-#   将 SystemUI/桌面/SF 压入 ZRAM，同时保留真正高压下的 ZRAM 兜底能力；
-# - min_free_kbytes=32768 + watermark_scale_factor=100 保留 ~147MB 异步空闲水位，既覆盖 49MB Gralloc 三缓冲，
-#   又不触发过度扫描；min_ttl_ms=5000 保护最近 5 秒活跃工作集免受抖动淘汰。
+# - THP 设为 madvise 且关闭 defrag，避免主线 CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS=y 引发大量 2MB 大页分配与 allocstall；
+# - swappiness=30 + min_ttl_ms=1000 允许重负载 Vulkan（如 GravityMark 占用 2GB+ 不可回收 GEM Shmem）时
+#   及时将后台冷匿名页换出到 6GB ZRAM，避免挤压文件页触发 lmkd 误杀前台应用；
+# - min_free_kbytes=49152 + watermark_scale_factor=150 + compaction_proactiveness=30 保留 ~200MB 异步空闲水位
+#   并由 kcompactd 提前整理 order-2/3 连续页，大幅降低滚动与纹理分配触发的同步 allocstall / compact_stall。
 elish_apply_vm_tuning() {
   echo madvise > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
   echo never > /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null || true
   echo 0 > /sys/kernel/mm/transparent_hugepage/khugepaged/defrag 2>/dev/null || true
   echo 0 > /proc/sys/vm/watermark_boost_factor 2>/dev/null || true
-  echo 32768 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
-  echo 100 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
+  echo 49152 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
+  echo 150 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
+  echo 30 > /proc/sys/vm/compaction_proactiveness 2>/dev/null || true
   echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
-  echo 10 > /proc/sys/vm/swappiness 2>/dev/null || true
-  echo 5000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
+  echo 30 > /proc/sys/vm/swappiness 2>/dev/null || true
+  echo 5 > /proc/sys/vm/dirty_background_ratio 2>/dev/null || true
+  echo 15 > /proc/sys/vm/dirty_ratio 2>/dev/null || true
+  echo 10 > /proc/sys/vm/stat_interval 2>/dev/null || true
+  echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
   for mswp in /dev/memcg/memory.swappiness \
               /dev/memcg/system/memory.swappiness \
               /dev/memcg/apps/memory.swappiness \
@@ -174,6 +185,6 @@ elish_apply_vm_tuning() {
               /dev/memcg/camera/memory.swappiness \
               /dev/memcg/protected-app/memory.swappiness \
               /dev/memcg/protect_memcg_*/memory.swappiness; do
-    [ -f "$mswp" ] && echo 10 > "$mswp" 2>/dev/null || true
+    [ -f "$mswp" ] && echo 30 > "$mswp" 2>/dev/null || true
   done
 }

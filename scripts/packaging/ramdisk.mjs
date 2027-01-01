@@ -15,7 +15,14 @@ export const components = new Map([
     ["vintf_codec2_618.xml", "scripts/ramdisk/vintf/codec2.xml"],
     ["elish618_bluetooth", "build/graphics/elish618_bluetooth"],
     ["elish618_thermal", "build/graphics/elish618_thermal"],
+    ["elish618_power", "build/graphics/elish618_power"],
+    ["vintf_power_618.xml", "scripts/ramdisk/vintf/power.xml"],
+    ["elish618_memtrack", "build/graphics/elish618_memtrack"],
     ["elish618_wait_wifi", "build/graphics/elish618_wait_wifi"],
+    ["elish618_wifi", "build/graphics/elish618_wifi"],
+    ["vintf_wifi_618.xml", "scripts/ramdisk/vintf/wifi.xml"],
+    ["libelish618_hostapd_shim.so", "build/graphics/lib64/libelish618_hostapd_shim.so"],
+    ["displayfeature.default.so", "build/graphics/lib64/displayfeature.default.so"],
     ["elish618_gatekeeper", "build/graphics/elish618_gatekeeper"],
     ["elish618_touch_settings.jar", "build/graphics/elish618_touch_settings.jar"],
     ["elish618_wifi_only.xml", "scripts/ramdisk/elish618_wifi_only.xml"],
@@ -26,6 +33,8 @@ export const components = new Map([
     ["audio64.primary.kona.so", "build/graphics/lib64/audio.primary.kona.so"],
     ["audio32.primary.kona.so", "build/graphics/lib32/audio.primary.kona.so"],
     ["camera.qcom.so", "build/graphics/lib64/camera.qcom.so"],
+    ["libGLESv2.so", "build/graphics/lib64/libGLESv2.so"],
+    ["libGLESv3.so", "build/graphics/lib64/libGLESv3.so"],
     ["vulkan.adreno.so", "build/graphics/vulkan.adreno.so"],
     ["vulkan32.adreno.so", "build/graphics/lib32/vulkan.adreno.so"],
 ]);
@@ -45,7 +54,7 @@ export const softwareFace = new Map([
         .map(file => [file, join("build/face", file)]),
 ]);
 const faceDigests = new Map();
-export const extraFiles = ["elish_dual_fg.ko", "qcomtee.ko", "elish618_touch_settings.jar", "elish618_thermal", "elish618_wait_wifi", "elish618_codec2", "vintf_codec2_618.xml", "elish618_bootctrl", "vintf_bootctrl_618.xml"];
+export const extraFiles = ["elish_dual_fg.ko", "qcomtee.ko", "elish618_touch_settings.jar", "elish618_thermal", "elish618_power", "vintf_power_618.xml", "elish618_memtrack", "elish618_wait_wifi", "elish618_wifi", "vintf_wifi_618.xml", "libelish618_hostapd_shim.so", "displayfeature.default.so", "elish618_codec2", "vintf_codec2_618.xml", "elish618_bootctrl", "vintf_bootctrl_618.xml"];
 if (useFpc) {
     components.set("elish618_fingerprint.sh", "scripts/ramdisk/elish618_fingerprint.sh");
     extraFiles.push("elish618_fingerprint.sh");
@@ -93,8 +102,7 @@ export function updateInit(old, {ksu = false} = {}) {
     }
     const header = readFileSync("scripts/ramdisk/disabled_419_services.txt", "utf8")
         .split("\n").map(line => line.trim()).filter(line => line && !line.startsWith("#"))
-        .filter(name => !useFpc || !["vendor.fps_hal", "vendor.qseecomd", "vendor.mtdservice-1-3",
-                                     "perf-hal-2-2"].includes(name))
+        .filter(name => !useFpc || !["vendor.fps_hal", "vendor.qseecomd", "vendor.mtdservice-1-3"].includes(name))
         .filter(name => !useMiTee || name !== "qteeconnector-hal-1-0")
         // 这些覆盖项只执行 true，显式使用无特权用户，不继承 init 的 root 默认值。
         .map(name => `service ${name} /system/bin/true\n    user nobody\n    override\n    disabled\n    oneshot\n`)
@@ -114,13 +122,29 @@ export function updateInit(old, {ksu = false} = {}) {
 }
 
 export function updateVendorManifest(manifest) {
-    // 单独保留原厂 HIDL 片段，不替换厂商温控守护进程或内核调速器；
-    // 同时声明 ITouchFeature AIDL V1 桩，避免 HyperOS 4 蓝牙 HID 连接时死等该服务。
+    // 替换为原生 6.18 AIDL IThermal / IMemtrack / ITouchFeature，并恢复 DisplayFeature HIDL 供原生 displayfeature.default.so 接管；
+    // 移除已淘汰的 4.19 HIDL memtrack@1.0 与 perf@2.2。
     assert(manifest.includes("</manifest>") && !manifest.includes("android.hardware.thermal"));
+    manifest = manifest.replace(/<hal format="hidl">[\s\S]*?<\/hal>/g, entry => {
+        const name = entry.match(/<name>([^<]+)<\/name>/)?.[1];
+        if (name === "android.hardware.memtrack" || name === "vendor.qti.hardware.perf") return "";
+        return entry;
+    });
+    const stock = readFileSync("build/vendor-manifest-orig.xml", "utf8");
+    const stockEntries = stock.match(/<hal format="hidl">[\s\S]*?<\/hal>/g) || [];
+    const dfEntry = stockEntries.find(hal => hal.includes("<name>vendor.xiaomi.hardware.displayfeature</name>"));
+    const dfBlock = (dfEntry && !manifest.includes("<name>vendor.xiaomi.hardware.displayfeature</name>"))
+        ? ("    " + dfEntry + "\n") : "";
     const tfBlock = manifest.includes("vendor.xiaomi.hw.touchfeature") ? "" : `    <hal format="aidl">
         <name>vendor.xiaomi.hw.touchfeature</name>
         <version>1</version>
         <fqname>ITouchFeature/default</fqname>
+    </hal>
+`;
+    const mtBlock = `    <hal format="aidl">
+        <name>android.hardware.memtrack</name>
+        <version>1</version>
+        <fqname>IMemtrack/default</fqname>
     </hal>
 `;
     const updated = manifest.replace("</manifest>", `    <hal format="aidl">
@@ -128,7 +152,7 @@ export function updateVendorManifest(manifest) {
         <version>1</version>
         <fqname>IThermal/default</fqname>
     </hal>
-${tfBlock}</manifest>`);
+${mtBlock}${tfBlock}${dfBlock}</manifest>`);
     return useFpc ? restoreBiometricHals(updated) : Buffer.from(updated);
 }
 
@@ -148,7 +172,7 @@ export function restoreBiometricHals(manifest) {
         return software.has(name) ? "" : entry;
     });
     for (const name of ["vendor.xiaomi.hardware.fingerprintextension", "android.hardware.gatekeeper",
-                        "android.hardware.keymaster", "vendor.qti.hardware.perf"]) {
+                        "android.hardware.keymaster"]) {
         const entry = entries.find(hal => hal.includes("<name>" + name + "</name>"));
         assert(entry, "原厂主清单缺少 " + name);
         if (!manifest.includes(entry)) manifest = manifest.replace("</manifest>", "    " + entry + "\n</manifest>");

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* SM8250 CDSP (PAS ID 18) 在 Hypervisor ClockSetup(8) 阶段需要开启 GCC
+ * 0x145000 / 0x145008 等 Compute/GEM NoC 时钟。主线 sm8250.dtsi 未为 &cdsp
+ * 声明 interconnects，icc_sync_state 会将非 keepalive 的 CO0 (qns_cdsp_mem_noc)
+ * 与 SH3 (qnm_cmpnoc) BCM 关闭，导致 0x145008 CLK_OFF 持续为 1 并返回 -0x30000F
+ * (-EINVAL)。
+ * 与 ABL 覆盖层共用：1 为 SM8250 SLAVE_CDSP_MEM_NOC / SLAVE_EBI_CH0，7 为
+ * QCOM_ICC_TAG_ALWAYS；qcom_q6v5_prepare 会在鉴权释放复位前投票拉起 CO0/SH3，
+ * 并在 handover 后释放投票。
+ */
+&cdsp {
+	interconnects = <&compute_noc 1 7 &mc_virt 1 7>;
+};

@@ -7,11 +7,17 @@
 
 #include "sm8250-xiaomi-elish-common.dtsi"
 #include "sm8250-xiaomi-elish-audio.dtsi"
+#include "sm8250-xiaomi-elish-cdsp.dtsi"
 #include "sm8250-xiaomi-elish-gpu.dtsi"
 #include "sm8250-xiaomi-elish-hall.dtsi"
 #include "sm8250-xiaomi-elish-refgen.dtsi"
 #include "sm8250-xiaomi-elish-thermal.dtsi"
 #include "sm8250-xiaomi-elish-touch.dtsi"
+#include "sm8250-xiaomi-elish-venus.dtsi"
+#include "sm8250-xiaomi-elish-icp.dtsi"
+#include "sm8250-xiaomi-elish-camera-depth.dtsi"
+#include "sm8250-xiaomi-elish-display.dtsi"
+#include "sm8250-xiaomi-elish-pen.dtsi"
 #include "sm8250-xiaomi-elish-keyboard.dtsi"
 
 / {

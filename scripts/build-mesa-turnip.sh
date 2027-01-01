@@ -158,7 +158,7 @@ EOF
     -Dandroid-libperfetto=disabled
     -Dgallium-drivers=
     -Dvulkan-drivers=freedreno
-    -Dfreedreno-kmds=msm
+    -Dfreedreno-kmds=kgsl,msm
     -Degl=disabled
     -Dgles1=disabled
     -Dgles2=disabled

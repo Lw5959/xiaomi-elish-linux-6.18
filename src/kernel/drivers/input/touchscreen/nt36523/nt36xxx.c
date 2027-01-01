@@ -366,7 +366,8 @@ static void nvt_pen(const u8 *pen)
 /* 原厂 0x7B 的参数为 disable。只切换笔扫描，不改变手指扫描和息屏手势。 */
 void nvt_apply_pen_mode(void)
 {
-	u8 command[] = { EVENT_MAP_HOST_CMD, 0x7b, ts->pen_docked };
+	u8 disable = (ts->pen_docked || ts->pen_user_disabled) ? 1 : 0;
+	u8 command[] = { EVENT_MAP_HOST_CMD, NVT_HOST_CMD_PEN_DISABLE, disable };
 
 	if (nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD) ||
 	    CTP_SPI_WRITE(ts->client, command, sizeof(command)))
@@ -376,13 +377,255 @@ void nvt_apply_pen_mode(void)
 /* 原厂充电抗噪模式：0x53 充电中，0x51 离线；下发后切回 EVENT_BUF_ADDR 供 IRQ 直接读取。 */
 void nvt_apply_charger_mode(void)
 {
-	u8 command[] = { EVENT_MAP_HOST_CMD, ts->usb_charging ? 0x53 : 0x51, 0x00 };
+	u8 command[] = {
+		EVENT_MAP_HOST_CMD,
+		ts->usb_charging ? NVT_HOST_CMD_CHARGER_ON : NVT_HOST_CMD_CHARGER_OFF,
+		0x00,
+	};
 
 	if (nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD) ||
 	    CTP_SPI_WRITE(ts->client, command, sizeof(command)))
 		dev_warn(&ts->client->dev, "charger mode command failed\n");
 	nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
 }
+
+static int nvt_send_touchfeature_locked(u8 cmd, u8 val)
+{
+	u8 buf[] = { EVENT_MAP_HOST_CMD, cmd, val };
+	int ret;
+
+	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
+	if (!ret)
+		ret = CTP_SPI_WRITE(ts->client, buf, sizeof(buf));
+	nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+	return ret;
+}
+
+static void nvt_init_touchmode_data(struct nvt_ts_data *data)
+{
+	static const struct {
+		enum xiaomi_touch_mode mode;
+		int min_v, max_v, def_v, init_v;
+	} init_tbl[] = {
+		{ TOUCH_GAME_MODE,         0, 1, 0, 0 },
+		{ TOUCH_ACTIVE_MODE,       0, 1, 0, 0 },
+		{ TOUCH_UP_THRESHOLD,      0, 4, 2, 2 },
+		{ TOUCH_TOLERANCE,         0, 4, 2, 2 },
+		{ TOUCH_AIM_SENSITIVITY,   0, 4, 2, 2 },
+		{ TOUCH_TAP_STABILITY,     0, 4, 2, 2 },
+		{ TOUCH_EXPERT_MODE,       1, 3, 1, 1 },
+		{ TOUCH_EDGE_FILTER,       0, 3, 2, 2 },
+		{ TOUCH_PANEL_ORIENTATION, 0, 3, 0, 0 },
+		{ TOUCH_REPORT_RATE,       0, 1, 0, 0 },
+		{ TOUCH_RESIST_RF,         0, 1, 0, 0 },
+		{ TOUCH_DOUBLETAP_MODE,    0, 1, 0, 0 },
+		{ TOUCH_PEN_ENABLE,        0, 1, 1, 1 },
+	};
+	int i;
+
+	memset(data->touch_mode, 0, sizeof(data->touch_mode));
+	for (i = 0; i < ARRAY_SIZE(init_tbl); i++) {
+		int m = init_tbl[i].mode;
+
+		data->touch_mode[m][XIAOMI_TOUCH_GET_MIN_VALUE] = init_tbl[i].min_v;
+		data->touch_mode[m][XIAOMI_TOUCH_GET_MAX_VALUE] = init_tbl[i].max_v;
+		data->touch_mode[m][XIAOMI_TOUCH_GET_DEF_VALUE] = init_tbl[i].def_v;
+		data->touch_mode[m][XIAOMI_TOUCH_SET_CUR_VALUE] = init_tbl[i].init_v;
+		data->touch_mode[m][XIAOMI_TOUCH_GET_CUR_VALUE] = init_tbl[i].init_v;
+	}
+}
+
+static void nvt_apply_touchfeatures_locked(bool force_all)
+{
+	static const struct {
+		enum xiaomi_touch_mode mode;
+		u8 cmd;
+	} game_cmds[] = {
+		{ TOUCH_GAME_MODE,       NVT_HOST_CMD_GAME_MODE },
+		{ TOUCH_UP_THRESHOLD,    NVT_HOST_CMD_UP_THRESHOLD },
+		{ TOUCH_TOLERANCE,       NVT_HOST_CMD_TOLERANCE },
+		{ TOUCH_TAP_STABILITY,   NVT_HOST_CMD_TAP_STABILITY },
+		{ TOUCH_AIM_SENSITIVITY, NVT_HOST_CMD_AIM_SENSITIVITY },
+		{ TOUCH_EDGE_FILTER,     NVT_HOST_CMD_EDGE_FILTER },
+	};
+	int i, cur, want;
+
+	if (ts->mode != NVT_ACTIVE || ts->removing)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(game_cmds); i++) {
+		int m = game_cmds[i].mode;
+
+		cur = ts->touch_mode[m][XIAOMI_TOUCH_GET_CUR_VALUE];
+		want = ts->touch_mode[m][XIAOMI_TOUCH_SET_CUR_VALUE];
+		if (!force_all && cur == want)
+			continue;
+		if (force_all && want == ts->touch_mode[m][XIAOMI_TOUCH_GET_DEF_VALUE])
+			continue;
+		if (nvt_send_touchfeature_locked(game_cmds[i].cmd, (u8)want) == 0)
+			ts->touch_mode[m][XIAOMI_TOUCH_GET_CUR_VALUE] = want;
+	}
+
+	cur = ts->touch_mode[TOUCH_PANEL_ORIENTATION][XIAOMI_TOUCH_GET_CUR_VALUE];
+	want = ts->touch_mode[TOUCH_PANEL_ORIENTATION][XIAOMI_TOUCH_SET_CUR_VALUE];
+	if (force_all ? (want != NVT_ORIENT_DEGREE_0) : (cur != want)) {
+		u8 ocmd = NVT_HOST_CMD_ORIENT_0_180;
+
+		if (want == NVT_ORIENT_DEGREE_90)
+			ocmd = NVT_HOST_CMD_ORIENT_90;
+		else if (want == NVT_ORIENT_DEGREE_270)
+			ocmd = NVT_HOST_CMD_ORIENT_270;
+		if (nvt_send_touchfeature_locked(ocmd, 0) == 0)
+			ts->touch_mode[TOUCH_PANEL_ORIENTATION][XIAOMI_TOUCH_GET_CUR_VALUE] = want;
+	}
+
+	cur = ts->touch_mode[TOUCH_RESIST_RF][XIAOMI_TOUCH_GET_CUR_VALUE];
+	want = ts->touch_mode[TOUCH_RESIST_RF][XIAOMI_TOUCH_SET_CUR_VALUE];
+	if (force_all ? (want != 0) : (cur != want)) {
+		u8 rfcmd = want ? NVT_HOST_CMD_RESIST_RF_ON : NVT_HOST_CMD_RESIST_RF_OFF;
+
+		if (nvt_send_touchfeature_locked(rfcmd, 0) == 0)
+			ts->touch_mode[TOUCH_RESIST_RF][XIAOMI_TOUCH_GET_CUR_VALUE] = want;
+	}
+}
+
+static void nvt_touchfeature_work_fn(struct work_struct *work)
+{
+	mutex_lock(&ts->lock);
+	nvt_apply_touchfeatures_locked(false);
+	mutex_unlock(&ts->lock);
+}
+
+static int nvt_mi_set_mode_locked(int mode, int val)
+{
+	int min_v, max_v;
+
+	if (mode < 0 || mode >= TOUCH_MODE_NUM)
+		return -EINVAL;
+
+	if (mode == TOUCH_DOUBLETAP_MODE) {
+		val = val ? 1 : 0;
+		ts->touch_mode[mode][XIAOMI_TOUCH_SET_CUR_VALUE] = val;
+		ts->touch_mode[mode][XIAOMI_TOUCH_GET_CUR_VALUE] = val;
+		device_set_wakeup_enable(&ts->client->dev, !!val);
+		return 0;
+	}
+
+	if (mode == TOUCH_PEN_ENABLE) {
+		val = val ? 1 : 0;
+		ts->touch_mode[mode][XIAOMI_TOUCH_SET_CUR_VALUE] = val;
+		ts->touch_mode[mode][XIAOMI_TOUCH_GET_CUR_VALUE] = val;
+		mutex_lock(&ts->lock);
+		ts->pen_user_disabled = !val;
+		if (ts->pen_user_disabled)
+			nvt_pen(NULL);
+		if (ts->mode == NVT_ACTIVE) {
+			nvt_apply_pen_mode();
+			nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
+		}
+		mutex_unlock(&ts->lock);
+		return 0;
+	}
+
+	min_v = ts->touch_mode[mode][XIAOMI_TOUCH_GET_MIN_VALUE];
+	max_v = ts->touch_mode[mode][XIAOMI_TOUCH_GET_MAX_VALUE];
+	val = clamp(val, min_v, max_v);
+	ts->touch_mode[mode][XIAOMI_TOUCH_SET_CUR_VALUE] = val;
+
+	if (mode == TOUCH_ACTIVE_MODE || mode == TOUCH_REPORT_RATE || mode == TOUCH_EXPERT_MODE) {
+		ts->touch_mode[mode][XIAOMI_TOUCH_GET_CUR_VALUE] = val;
+		return 0;
+	}
+
+	queue_work(system_freezable_wq, &ts->touchfeature_work);
+	return 0;
+}
+
+static long nvt_xiaomi_touch_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	int user_cmd = _IOC_NR(cmd);
+	int *buf;
+	int mode, i;
+	long ret = 0;
+
+	if (!ts || ts->removing)
+		return -ENODEV;
+
+	buf = kcalloc(XIAOMI_TOUCH_MAX_BUF, sizeof(int), GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	if (copy_from_user(buf, (void __user *)arg, XIAOMI_TOUCH_MAX_BUF * sizeof(int))) {
+		kfree(buf);
+		return -EFAULT;
+	}
+
+	mutex_lock(&ts->mi_lock);
+	mode = buf[0];
+	switch (user_cmd) {
+	case XIAOMI_TOUCH_SET_CUR_VALUE:
+		buf[0] = nvt_mi_set_mode_locked(mode, buf[1]);
+		break;
+	case XIAOMI_TOUCH_GET_CUR_VALUE:
+	case XIAOMI_TOUCH_GET_DEF_VALUE:
+	case XIAOMI_TOUCH_GET_MIN_VALUE:
+	case XIAOMI_TOUCH_GET_MAX_VALUE:
+		if (mode >= 0 && mode < TOUCH_MODE_NUM) {
+			if (mode == TOUCH_DOUBLETAP_MODE && user_cmd == XIAOMI_TOUCH_GET_CUR_VALUE)
+				buf[0] = device_may_wakeup(&ts->client->dev) ? 1 : 0;
+			else
+				buf[0] = ts->touch_mode[mode][user_cmd];
+		} else {
+			buf[0] = -EINVAL;
+		}
+		break;
+	case XIAOMI_TOUCH_GET_MODE_VALUE:
+		if (mode >= 0 && mode < TOUCH_MODE_NUM) {
+			buf[0] = ts->touch_mode[mode][XIAOMI_TOUCH_GET_CUR_VALUE];
+			buf[1] = ts->touch_mode[mode][XIAOMI_TOUCH_GET_DEF_VALUE];
+			buf[2] = ts->touch_mode[mode][XIAOMI_TOUCH_GET_MIN_VALUE];
+			buf[3] = ts->touch_mode[mode][XIAOMI_TOUCH_GET_MAX_VALUE];
+		} else {
+			ret = -EINVAL;
+		}
+		break;
+	case XIAOMI_TOUCH_RESET_MODE:
+		if (mode == TOUCH_GAME_MODE) {
+			for (i = 0; i <= TOUCH_REPORT_RATE; i++) {
+				if (i == TOUCH_PANEL_ORIENTATION || i == TOUCH_EXPERT_MODE)
+					continue;
+				nvt_mi_set_mode_locked(i, ts->touch_mode[i][XIAOMI_TOUCH_GET_DEF_VALUE]);
+			}
+			buf[0] = 0;
+		} else if (mode > 0 && mode < TOUCH_REPORT_RATE) {
+			buf[0] = nvt_mi_set_mode_locked(mode, ts->touch_mode[mode][XIAOMI_TOUCH_GET_DEF_VALUE]);
+		} else {
+			buf[0] = -EINVAL;
+		}
+		break;
+	case XIAOMI_TOUCH_SET_LONG_VALUE:
+		buf[0] = (mode >= 0 && mode < TOUCH_MODE_NUM && buf[1] > 0 && buf[1] <= XIAOMI_TOUCH_MAX_BUF - 2)
+			? nvt_mi_set_mode_locked(mode, buf[2]) : -EINVAL;
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+	mutex_unlock(&ts->mi_lock);
+
+	if (ret == 0 && copy_to_user((void __user *)arg, buf, XIAOMI_TOUCH_MAX_BUF * sizeof(int)))
+		ret = -EFAULT;
+
+	kfree(buf);
+	return ret;
+}
+
+static const struct file_operations nvt_xiaomi_touch_fops = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = nvt_xiaomi_touch_ioctl,
+	.compat_ioctl = nvt_xiaomi_touch_ioctl,
+	.llseek = noop_llseek,
+};
 
 static void nvt_charger_work_fn(struct work_struct *work)
 {
@@ -577,8 +820,11 @@ static void nvt_resume(struct work_struct *work)
 		ts->watchdog_frames = 0;
 		ts->checksum_errors = 0;
 		ts->mode = NVT_ACTIVE;
+	if (ts->mode == NVT_ACTIVE) {
+		nvt_apply_touchfeatures_locked(true);
 		enable_irq(ts->client->irq);
 		dev_info(&ts->client->dev, "scan active, pid=%04x fw=%02x\n", ts->nvt_pid, ts->fw_ver);
+	}
 	} else {
 		ts->mode = NVT_OFF;
 		dev_err(&ts->client->dev, "touch resume: %d\n", ret);
@@ -739,14 +985,24 @@ static int nvt_probe(struct spi_device *spi)
 	if (spi->irq < 0)
 		return spi->irq;
 	mutex_init(&ts->lock);
+	mutex_init(&ts->mi_lock);
 	init_completion(&ts->pm_resume_done);
 	complete_all(&ts->pm_resume_done);
 	INIT_WORK(&ts->resume_work, nvt_resume);
 	INIT_WORK(&ts->charger_work, nvt_charger_work_fn);
+	INIT_WORK(&ts->touchfeature_work, nvt_touchfeature_work_fn);
+	nvt_init_touchmode_data(ts);
 	ts->usb_charging = power_supply_is_system_supplied() > 0;
 	ret = nvt_register_inputs(dev);
 	if (ret)
 		return ret;
+	ts->mi_misc.minor = MISC_DYNAMIC_MINOR;
+	ts->mi_misc.name = XIAOMI_TOUCH_DEVICE_NAME;
+	ts->mi_misc.fops = &nvt_xiaomi_touch_fops;
+	if (misc_register(&ts->mi_misc) == 0)
+		ts->mi_misc_registered = true;
+	else
+		dev_warn(dev, "failed to register /dev/%s\n", XIAOMI_TOUCH_DEVICE_NAME);
 	{
 		struct power_supply *supply;
 
@@ -791,6 +1047,11 @@ static void nvt_remove(struct spi_device *spi)
 	nt36523_disarm_wake(panel);
 	mutex_unlock(&panel->follower_lock);
 	drm_panel_remove_follower(&ts->display);
+	if (ts->mi_misc_registered) {
+		misc_deregister(&ts->mi_misc);
+		ts->mi_misc_registered = false;
+	}
+	cancel_work_sync(&ts->touchfeature_work);
 	cancel_work_sync(&ts->charger_work);
 	cancel_work_sync(&ts->resume_work);
 	device_init_wakeup(&spi->dev, false);

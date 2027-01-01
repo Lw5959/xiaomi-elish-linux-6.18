@@ -1,10 +1,29 @@
-# 小米平板 5 Pro Wi-Fi · 澎湃 OS 4（Linux 6.18.32）v6 正式线刷包
+# 小米平板 5 Pro Wi-Fi · 澎湃 OS 4（Android 17 GKI 6.18.32）v7 正式线刷包
 
-仅适用于 **elish / K81A / M2105K81AC**，澎湃 OS 4（`OS4.0.6.0.XPYCNXM`），Linux `6.18.32`（发行档案：`elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v6`）。不是卡刷包，请勿用于 5G 版或其他机型。
+仅适用于 **elish / K81A / M2105K81AC**，澎湃 OS 4（`OS4.0.6.0.XPYCNXM`），Google AOSP ACK `android17-6.18` GKI（`6.18.32-android17-6-elish+`，发行档案：`elish-OS4.0.6.0.XPYCNXM-6.18.32-release-v7`）。不是卡刷包，请勿用于 5G 版或其他机型。
 
-**不必选择屏幕或指纹厂商。** 三个 boot 只区分 Root 方案（Magisk / 免 Root / KernelSU v3.3.2），共用一个 `vendor_boot.img`。开机时根据 ABL 的面板 ID 自动匹配 CSOT / BOE 与对应触控固件，原厂指纹服务独立识别 FPC / Goodix。目前已在 CSOT + FPC 对照机上完成三种启动镜像（`boot.img` / `boot_noroot.img` / `boot_ksu.img`）与实机持久刷入验证；BOE 面板、Goodix 指纹仍建议在充分备份后实测。
+**不必选择屏幕或指纹厂商。** 三个 boot 只区分 Root 方案（Magisk v31.1 / 纯净免 Root / 官方 KernelSU v3.3.2 原生 LKM），共用一个 `vendor_boot.img`。开机时根据 ABL 的面板 ID 自动匹配 CSOT / BOE 与对应触控固件，原厂指纹服务独立识别 FPC / Goodix。目前已在 CSOT + FPC 对照机上完成三种启动镜像（`boot.img` / `boot_noroot.img` / `boot_ksu.img`）RAM 引导与实机全链路验收；BOE 面板、Goodix 指纹仍建议在充分备份后实测。
 
-本归档为 **v6 正式版线刷包**，在 v5 正式版基础上完成了 Mesa 26.3.3 64/32 位全源码 Turnip GPU 驱动升级、全系统 **UBWC 3.0 硬件压缩直出**、**Adreno 650 Vulkan Compute GPU ISP**、A650 GMEM/IOVA 与游戏崩溃根治、**67W PPS 双电荷泵真闭环调压**与 SMB5 充电恢复、杜比/小米「音质音效」修复、小米激活锁 `cloudsp_fid` 修复、6 GB 内存扩展无限重启根治以及全仓零编译警告构建：
+本归档为 **v7 正式版线刷包**，在 v6 正式版基础上完成了内核基座迁移至 **AOSP ACK `android17-6.18` 官方 GKI + 官方 KernelSU v3.3.2 原生 LKM**、全面清理 4.19 残留 HAL/服务、Venus 硬件视频编码与 DisplayFeature 补齐、**相机点击对焦虚焦根治与 GPU ISP 提速**，以及**浏览器与全系统 120 Hz 深度调度流畅度优化**：
+- **Google AOSP ACK `android17-6.18` GKI 内核基座与官方 KernelSU v3.3.2 原生 LKM 模式（`boot_noroot.img` / `boot_ksu.img`）**：
+  - 内核升级至 AOSP `android17-6.18` GKI（`6.18.32-android17-6-elish+`），严格对齐官方 KMI ABI（`sizeof(struct module)=1664`、`offsetof(task_struct, pid)=1816`、`KCFI 0x6fbb3035`），直接加载未修改的官方 `android17-6.18_kernelsu.ko`（`242/242` 符号 0 警告匹配，`KSU_VER=32767`，`tainted=12288`）；
+  - `boot_noroot.img` 采用完全去 Magisk 的纯净静态 `elish618_bootinit` + 独立 `elish618_resetprop` + 原厂 `u:r:init:s0` 方案，既可直接免 Root 启动，也能直接交由官方 KernelSU Manager 或 Magisk App 原生一键修补；
+  - `boot_ksu.img` 由官方 `ksud boot-patch` 直接在纯净 `boot_noroot.img` 上原生修补 `android17-6.18_kernelsu.ko` 生成（安装随包 `KernelSU_v3.3.2_32767-release.apk` 即可管理授权）；同时保留 `boot.img`（Magisk v31.1）兼容既有用户。
+- **Windows 线刷脚本全面修复（[deploy/fastboot/*.bat](../deploy/fastboot/)）**：移除此前 `.bat` 中无 BOM UTF-8 中文注释末尾字节 `0x82` 在中文 Windows `cmd.exe`（CP936 / GBK）下吞掉换行导致 `if (` 被合并、脚本直接报 `此时不应有 )。` 退出的致命缺陷；改用纯 7-bit ASCII + `chcp 65001`、用 `for /f` 精确解析 `fastboot getvar` 替代 `findstr /r ...$`（消除纯 LF 输出误判）、改用临时文件收集 `check-upgrade.sh` 结果以兼容空格/括号/中文/`!` 路径，并补齐所有失败路径的明确错误提示与 `--erase-data` 任意参数顺序支持。
+- **全面替换 4.19 残留 HAL 与主线硬件驱动补齐**：
+  - 原生 AIDL V1 `elish618_power`（`SCHED_FIFO` 实时调度）+ `elish618_memtrack` + `elish618_wifi` / `libelish618_hostapd_shim.so` 全面取代旧版 4.19 `perf-hal`/`memtrack@1.0`；
+  - `elish618_codec2` 补齐主线 Venus V4L2 硬件视频编码（`c2.qti.avc.encoder`、`c2.qti.hevc.encoder`，全部 8/8 硬件编解码器在线），实机 1080p30 HEVC + 48 kHz 立体声 AAC 录屏/录像回放解码通过；
+  - 新增原生 `displayfeature.default.so` 并合入 [0076](../patches/0076-drm-msm-dpu1-fix-pcc-ctm-transpose.patch)（DPU1 PCC/CTM 转置修复），接管系统色温/色彩风格调节；
+  - 合入小米 `millet` 内核冻结监控机制（[0078](../patches/0078-millet-netlink-kconfig-makefile.patch) + [0079](../patches/0079-millet-binder-freezer-signal-hooks.patch)）、`DW9714` 硬件 LSC 阻尼（[0077](../patches/0077-media-i2c-dw9714-enable-lsc-damping.patch)）、可选闭源 `KGSL` 驱动骨架（[0075](../patches/0075-gpu-kgsl-hook-kconfig-makefile.patch)，默认关闭，不影响 Mesa Turnip）、Spectra 480 ICP/BPS/IPE 模块与 HI556 副摄/手写笔反向充板级运行时 DTBO 叠加。
+- **相机点击对焦虚焦根治与 GPU ISP 提速（[src/camera/](../src/camera/)）**：
+  - 实测查明 `DW9714/CN3927` 启用硬件 LSC 阻尼后在马达坡道运动期间静默丢弃新 I2C 写入的硬件根因（物理 VCM 零回差），改用单次 `VIDIOC_S_CTRL` + 精确 LSC 忙等待门控（`delta * 400 µs + 15 ms`），同步启用 `AF_REGIONS` 点击 ROI 映射、AF 扫描期冻结 AE/TNR 与 5 点抛物线亚步插值；将 GPU ISP Pass 2 双边降噪优化为 13-tap 5×5 菱形 + 硬件 `exp2()`，预览耗时由 `31–33 ms` 降至 `20.8–28.6 ms`。
+  - 实机验收：远距/近距点击对焦精准锁定且 3 秒保持零漂移，13MP 后置拍照（`4208×3120`、`386 ms`）、8MP 前置拍照（`3280×2464`、`246 ms`）、1080p30 HEVC 录像及 4 次连续前后摄切换均零花屏、零超时。
+- **浏览器与全系统 120 Hz 深度流畅度优化（[elish618_power.c](../src/power/elish618_power.c) + [elish618_allocator.c](../src/graphics/elish618_allocator.c) + [scripts/ramdisk/](../scripts/ramdisk/)）**：
+  - 亮屏交互态将 `/dev/cpuset/top-app/cpus` 隔离至 `4-7` 中大核（息屏及省电模式自动切回 `0-7` 核承担待机），将 `foreground` 组 1,600+ 非前台服务线程静息 `uclamp.min` 降回 `0`，并将 `com.android.systemui` 与 `elish618_allocator`（`NI=-8`、6 Binder 线程）划入 `display` / `display-performance`（`4-7` 核、`uclamp 60~82`）；交互提频抬至桶 4（`uclamp=82`、`1000–1200 ms` 覆盖完整平板惯性滑动）并优化 `SurfaceFlinger` `app.duration=12.5 ms`；
+  - 将三簇 `schedutil/rate_limit_us` 由 `0` 修正为 `2000`（息屏 `4000`），调频抖动降 77% 并消除 `sugov` 实时抢占；拆分高频硬件中断（`apps_rsc`/`990000.spi`→CPU4、`gpu-irq`→CPU5、`ufshcd`→CPU1）；优化 VM 水位与主动规整（`min_free_kbytes=49152`、`watermark_scale_factor=150`、`compaction_proactiveness=30`，`allocstall` 降 90%、`compact_stall` 降 89%）；守护脚本改用 mksh 零 fork `read` 内建读取，采样窗口脚本开销降至 `0.00 ms`。
+  - 全新开机对照实测：小米浏览器首页 `87.3 → 110.9 FPS`（120 Hz `97.3%`、>25 ms 卡顿 `38 → 6` 次 `-84%`），真实网页（IT 之家）`102.7–116.3 FPS`（120 Hz `96.2–98.9%`），B 站重网页 5 个核心渲染线程小核误落率 `23–31% → 0.0%`（`DrawFrames` 峰值 `-73%`、`WebViewFunctor::drawVk` 峰值 `-84%`、`allocateHelper` p95 `-77%`）；控制中心实时模糊 `114.8–117.0 FPS`（120 Hz `98.5%`、`janky(legacy)` `4.10%`、`deq>2ms=0`）；系统桌面 `113.6 FPS`、应用商店 `114.6 FPS`、系统设置 `111.3 FPS`、3D 赛车 `SuperTuxKart` 实景赛道 `119.9 FPS`（1% Low `120.0 FPS`）；全流程 `0` 新增 tombstone。
+
+以下保留 v6 正式版已包含并持续生效的全部核心升级（均已于 v7 回归确认）：
 - **Mesa 26.3.3 Turnip（64/32 位源码构建）、全系统 UBWC 3.0 硬件压缩与 A650 GPU 崩溃根治（[0004](../patches/0004-drm-msm-a650-gmem-and-qcom-pon-bootloader-failsafe.patch) + [mesa/0001](../patches/mesa/0001-elish-turnip-26.3.3-android-fixes.patch) + [elish618_gralloc.h](../src/graphics/elish618_gralloc.h) + [drm_display_present.cpp](../src/composer3/drm_display_present.cpp)）**：
   - 升级 Adreno 650 Turnip Vulkan 1.3.363 驱动至 Mesa 26.3.3 并同时提供 64 位与 32 位 `vulkan.adreno.so`，补齐 `elish618` `gralloc`、`BGRA`、64/32 位 `ANGLE` 与 `mediaserver32` 渲染兼容，彻底消除 `mediaserver32` `no suitable EGLConfig` 连崩、`libGLESv2_angle.so GL_CopyImageSubData` 纹理拷贝崩溃及 `onVkDeviceFault` 设备丢失；
   - 移除 [0004](../patches/0004-drm-msm-a650-gmem-and-qcom-pon-bootloader-failsafe.patch) 中遗留的旧 Mesa 25.0 `GMEM_BASE=0x100000` 覆盖（恢复上游 Linux 6.18 A650 `GMEM_BASE=0`），在 Turnip 关闭与 Linux 6.18 `drm_gpuvm` 冲突的 `has_vm_bind` / `has_set_iova`，并修复上游 Mesa 26.3.3 `tu_image.cc` 在 A650 上对 `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` + `DRM_FORMAT_MOD_QCOM_COMPRESSED` 遗漏重置 `tile_mode = TILE6_3` 导致 `SystemUI` `VK_ERROR_DEVICE_LOST` 的缺陷；
@@ -71,16 +90,16 @@
 
 ## 选择一个脚本
 
-**保数据按兼容条件判断，支持同源 v3 / v4 / v5 直接升级到 v6。** 旧版没有标记时，仅接受已知 OS4.0.6.0.XPYCNXM / 6.18.32-elish 基线；新版须匹配 `k81a-qti-f2fs-a1`，且来源代数不得高于目标（v6 目标代数为 `6`，放行 v3/v4/v5/v6，阻止向旧代降级）。两条路径均核对原厂认证服务、用户解锁、虚拟 A/B、七个逻辑分区和数据挂载。软件凭据、无法解锁、来源不明或正在合并更新时请停止。`--from-v3` 只是 `--keep-data` 的旧别名，同样执行检查。检查不迁移密码或应用密钥。
+**保数据按兼容条件判断，支持同源 v3 / v4 / v5 / v6 直接升级到 v7。** 旧版没有标记时，仅接受已知 OS4.0.6.0.XPYCNXM / 6.18.32-elish 基线；新版须匹配 `k81a-qti-f2fs-a1`，且来源代数不得高于目标（v7 目标代数为 `7`，放行 v3/v4/v5/v6/v7，阻止向旧代降级）。两条路径均核对原厂认证服务、用户解锁、虚拟 A/B、七个逻辑分区和数据挂载。软件凭据、无法解锁、来源不明或正在合并更新时请停止。`--from-v3` 只是 `--keep-data` 的旧别名，同样执行检查。检查不迁移密码或应用密钥。
 
 | 用户数据 | Root | macOS / Linux | Windows |
 | --- | --- | --- | --- |
 | 保留 | Magisk v31.1 | `./flash_all_except_storage.sh --keep-data` | `flash_all_except_storage.bat --keep-data` |
-| 保留 | KernelSU v3.3.2 | `./flash_all_except_storage_ksu.sh --keep-data` | `flash_all_except_storage_ksu.bat --keep-data` |
-| 保留 | 无 | `./flash_all_except_storage_no_magisk.sh --keep-data` | `flash_all_except_storage_no_magisk.bat --keep-data` |
+| 保留 | KernelSU v3.3.2 (LKM) | `./flash_all_except_storage_ksu.sh --keep-data` | `flash_all_except_storage_ksu.bat --keep-data` |
+| 保留 | 纯净免 Root | `./flash_all_except_storage_no_magisk.sh --keep-data` | `flash_all_except_storage_no_magisk.bat --keep-data` |
 | **清空** | Magisk v31.1 | `./flash_all.sh --erase-data` | `flash_all.bat --erase-data` |
-| **清空** | KernelSU v3.3.2 | `./flash_all_ksu.sh --erase-data` | `flash_all_ksu.bat --erase-data` |
-| **清空** | 无 | `./flash_all_no_magisk.sh --erase-data` | `flash_all_no_magisk.bat --erase-data` |
+| **清空** | KernelSU v3.3.2 (LKM) | `./flash_all_ksu.sh --erase-data` | `flash_all_ksu.bat --erase-data` |
+| **清空** | 纯净免 Root | `./flash_all_no_magisk.sh --erase-data` | `flash_all_no_magisk.bat --erase-data` |
 
 在解压目录中运行所选命令，不传 `--panel`。不带确认参数时脚本会停止。MiFlash 不会自动传递这些参数，请使用命令行。**不要为解决保数据入口报错而改用清空命令**。不要在升级快照合并过程中操作。
 
@@ -103,7 +122,7 @@
 若出现开机动画后回到锁屏，`current_sf_abort` 会筛选 SurfaceFlinger 的纹理创建失败时间、尺寸和格式。请说明当时正在解锁、移动指针还是播放视频；格式本身不能确定是哪个应用引起。完整重启可能清除这部分记录。
 
 - 首次启动可能需要用绑定的小米账号激活。请设置并记住锁屏密码。使用 USB 调试时，首次连接需在平板上确认授权。
-- 带 Magisk Root 版本可安装随包提供的 `Magisk-v31.1.apk`；KernelSU 版本可安装随包提供的 `KernelSU_v3.3.2_32767-release.apk`（如从 Magisk 切换至 KernelSU，建议先移除冲突的 Magisk 专有模块，Zygisk 能力可改用 ZygiskNext / ReZygisk）；无 Root 版本仅使用 `magiskinit` 释放主线 HAL，不启用 Root 服务。
+- 带 Magisk Root 版本可安装随包提供的 `Magisk-v31.1.apk`；KernelSU 版本可安装随包提供的 `KernelSU_v3.3.2_32767-release.apk`（如从 Magisk 切换至 KernelSU，建议先移除冲突的 Magisk 专有模块，Zygisk 能力可改用 ZygiskNext / ReZygisk）；纯净免 Root 版本使用独立静态 `elish618_bootinit` + `elish618_resetprop` 释放主线 HAL，不含任何 Magisk/Root 组件。
 - 本移植系统关闭了 AVB 校验，SELinux 处于 Permissive 模式，用户数据未启用文件级加密。请勿将本机用于存放敏感数据。
 - 指纹使用原厂认证服务。人脸解锁采用 2D 软件比对，未接入 TEE，不能用于支付认证。相关开源许可见 `FACE-LICENSES.txt`。
 - 启动画面切换可能短暂黑屏。原生分辨率支持 120 Hz，部分应用开关动画仍会掉帧。低电量关机充电和长时间待机后的唤醒尚未完整验证。

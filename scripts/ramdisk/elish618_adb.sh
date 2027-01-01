@@ -85,6 +85,10 @@ for fwdir in /vendor/firmware /vendor/etc/firmware; do
   fi
 done
 
+# 映射 Spectra 480 ICP 固件供按需硬件 ISP 模块加载
+[ -f /vendor/firmware/CAMERA_ICP.elf ] && \
+  ln -sf /vendor/firmware/CAMERA_ICP.elf /dev/elish618_fw/CAMERA_ICP.elf
+
 # 映射高通 ADSP / CDSP / SLPI 分段固件并唤醒远程处理器（电池管理 / GLINK / 传感器）
 if [ -d /vendor/firmware_mnt/image ]; then
   for dsp in adsp cdsp slpi venus; do
@@ -133,9 +137,10 @@ if [ -f /debug_ramdisk/elish618_facesvc.jar ] && [ ! -f /dev/elish618_ov/face/.r
   ) &
 fi
 
-# 异步加载主线 Venus。按 video4linux 下的 qcom-venus-decoder / encoder 名称识别，编号由探测顺序决定。
+# 异步加载主线 Venus 与 Spectra 480 ICP/BPS/IPE 硬件 ISP。按 video4linux 名称识别，编号由探测顺序决定。
 (
-  for vko in v4l2-mem2mem.ko videobuf2-dma-contig.ko venus-core.ko venus-dec.ko venus-enc.ko; do
+  for vko in v4l2-mem2mem.ko videobuf2-dma-contig.ko venus-core.ko venus-dec.ko venus-enc.ko \
+             qcom-camss-icp.ko qcom-camss-bps.ko qcom-camss-ipe.ko; do
     if [ -f "/debug_ramdisk/${vko}" ]; then
       insmod "/debug_ramdisk/${vko}" 2>/dev/kmsg && logk "loaded ${vko}" || logk "insmod ${vko} failed"
     fi
@@ -398,9 +403,15 @@ ensure_p2p0() {
 # 优化主线 Adreno 650 GPU、UFS 与 Kryo 585 CPU schedutil 响应（亮屏保底消除侧滑返回延迟，息屏自动放宽省电）
 apply_perf_floors() {
   if [ "$1" = "idle" ]; then
+    echo 0-7 > /dev/cpuset/top-app/cpus 2>/dev/null || true
     echo 300000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
     echo 710400 > /sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq 2>/dev/null || true
     echo 844800 > /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 2>/dev/null || true
+    for sg in /sys/devices/system/cpu/cpufreq/policy*/schedutil; do
+      if [ -d "$sg" ]; then
+        echo 4000 > "$sg/rate_limit_us" 2>/dev/null || true
+      fi
+    done
     for gdf in /sys/class/devfreq/*gpu*; do
       [ -d "$gdf" ] && echo 305000000 > "$gdf/min_freq" 2>/dev/null || true
     done
@@ -408,12 +419,14 @@ apply_perf_floors() {
       [ -d "$udf" ] && echo 37500000 > "$udf/min_freq" 2>/dev/null || true
     done
   else
+    echo 4-7 > /dev/cpuset/top-app/cpus 2>/dev/null || true
     echo 1248000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
     echo 1958400 > /sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq 2>/dev/null || true
     echo 2265600 > /sys/devices/system/cpu/cpufreq/policy7/scaling_min_freq 2>/dev/null || true
+    # rate_limit_us=2000us (500Hz) 既满足 120Hz 8.33ms 帧预算，又消除 rate_limit_us=0 导致的 4,000Hz+ 调频抖动与 sugov 实时抢占
     for sg in /sys/devices/system/cpu/cpufreq/policy*/schedutil; do
       if [ -d "$sg" ]; then
-        echo 0 > "$sg/rate_limit_us" 2>/dev/null || echo 0 > "$sg/up_rate_limit_us" 2>/dev/null || true
+        echo 2000 > "$sg/rate_limit_us" 2>/dev/null || echo 2000 > "$sg/up_rate_limit_us" 2>/dev/null || true
       fi
     done
     for gdf in /sys/class/devfreq/*gpu*; do
@@ -425,20 +438,52 @@ apply_perf_floors() {
     for udf in /sys/class/devfreq/*ufshc*; do
       [ -d "$udf" ] && echo 300000000 > "$udf/min_freq" 2>/dev/null || true
     done
-    # 交互组保持 uclamp.min=45（桶 2=408 > A55 算力 284），display 组保持 uclamp.min=60（桶 3=612）与 shares=5120；
-    # 息屏时不归零，确保锁屏亮屏首帧即享大核（空闲 CPU 仍正常进入 s2idle）。
-    for cg in top-app foreground foreground_window; do
+    # top-app / foreground_window 保持 uclamp.min=45 与 latency_sensitive=1；foreground 静息归 0 不挤占 4-7 核；
+    # display 组保持 uclamp.min=60 与 shares=5120，并确保 allocator 驻留 display-performance (4-7 核)。
+    for cg in top-app foreground_window; do
       [ -f "/dev/cpuctl/$cg/cpu.uclamp.min" ] && echo 45 > "/dev/cpuctl/$cg/cpu.uclamp.min" 2>/dev/null || true
+      [ -f "/dev/cpuctl/$cg/cpu.uclamp.latency_sensitive" ] && echo 1 > "/dev/cpuctl/$cg/cpu.uclamp.latency_sensitive" 2>/dev/null || true
     done
+    [ -f /dev/cpuctl/foreground/cpu.uclamp.min ] && echo 0 > /dev/cpuctl/foreground/cpu.uclamp.min 2>/dev/null || true
+    [ -f /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive ] && echo 0 > /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive 2>/dev/null || true
+    [ -f /dev/cpuctl/foreground/cpu.shares ] && echo 1024 > /dev/cpuctl/foreground/cpu.shares 2>/dev/null || true
     [ -f /dev/cpuctl/display/cpu.uclamp.min ] && echo 60 > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null || true
+    [ -f /dev/cpuctl/display/cpu.uclamp.latency_sensitive ] && echo 1 > /dev/cpuctl/display/cpu.uclamp.latency_sensitive 2>/dev/null || true
     [ -f /dev/cpuctl/display/cpu.shares ] && echo 5120 > /dev/cpuctl/display/cpu.shares 2>/dev/null || true
+    alloc_pid=$(pidof elish618_allocator 2>/dev/null)
+    if [ -n "$alloc_pid" ]; then
+      echo "$alloc_pid" > /dev/cpuctl/display/cgroup.procs 2>/dev/null || true
+      echo "$alloc_pid" > /dev/cpuset/display-performance/cgroup.procs 2>/dev/null || true
+    fi
   fi
+}
+
+# 按子系统拆分硬件中断亲和性，解除所有高频中断堆积在 CPU0 (A55 小核) 引起的 VSync/触控/GPU 围栏抖动：
+# - CPU4 (0x10, A77 大核): apps_rsc (RPMh 调频)、显示 MDSS/DPU、触控 SPI/GPIO
+# - CPU5 (0x20, A77 大核): Adreno 650 gpu-irq 渲染围栏完成中断
+# - CPU1 (0x02): ufshcd 存储 I/O；CPU2/CPU3 (0x04/0x08): QCA6390 Wi-Fi PCIe MSI
+tune_irq_affinity() {
+  [ -r /proc/interrupts ] || return 0
+  awk '
+    NR > 1 && $1 ~ /^[0-9]+:$/ {
+      n = substr($1, 1, length($1) - 1)
+      line = $0
+      if (line ~ /gpu-irq/) print n, "20"
+      else if (line ~ /apps_rsc|ae00000|msm_mdss|990000\.spi|nt36523|NVT/) print n, "10"
+      else if (line ~ /ufshcd/) print n, "02"
+      else if (line ~ /DP_EXT_IRQ/) print n, "08"
+      else if (line ~ /DW-PCI-MSI.* (ce[0-9]|mhi)/) print n, "04"
+    }
+  ' /proc/interrupts 2>/dev/null | while read -r irq mask; do
+    [ -w "/proc/irq/$irq/smp_affinity" ] && echo "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+  done
 }
 ELISH_COMMON_FUNCS_ONLY=1
 . /debug_ramdisk/elish618_common.sh
 unset ELISH_COMMON_FUNCS_ONLY
 elish_apply_vm_tuning
 apply_perf_floors active
+tune_irq_affinity
 
 # 加载 NT36523 SPI 电容触控模块（严格等待 elish618_composer3 完成 1->0->1 双通道 DSI 复位亮屏后再加载，防止冲掉 TDDI SRAM 固件）
 if [ -f /debug_ramdisk/nt36523_ts.ko ]; then
@@ -449,6 +494,7 @@ if [ -f /debug_ramdisk/nt36523_ts.ko ]; then
   done
   sleep 0.3
   insmod /debug_ramdisk/nt36523_ts.ko 2>/dev/kmsg && logk "loaded nt36523_ts.ko touchscreen module" || logk "insmod nt36523_ts.ko failed"
+  tune_irq_affinity
 fi
 
 # 原生 adbd 随 APEX 启动。此脚本只负责系统服务调优，不改写 USB 开关。

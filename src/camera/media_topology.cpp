@@ -299,7 +299,37 @@ bool probe_camss_routes(MediaGraphRoute routes[2]) {
     return false;
 }
 
-void stop_v4l2_pipeline(ElishCameraDevice *dev) {
+static std::mutex g_cam_pipe_mtx;
+static uint64_t g_last_pipe_stop_ns = 0;
+static constexpr uint64_t kCameraSwitchSettleNs = 50000000ULL; /* 前后摄快切供电/CCI 稳定间隔 50ms */
+static constexpr int kStartupDiscardFrames = 3;                /* 丢弃上电首 3 帧待 AE/增益生效，消除首帧白闪/残帧 */
+
+static void disable_dynamic_media_links(const MediaGraphRoute &rt) {
+    if (!rt.valid || rt.media_dev.empty()) return;
+    int mfd = open(rt.media_dev.c_str(), O_RDWR | O_CLOEXEC);
+    if (mfd < 0) return;
+    /* sensor->csiphy 在主线 6.18 为 IMMUTABLE，只关闭动态链路 csiphy->csid 与 csid->vfe */
+    (void)setup_media_link(mfd, rt.csid_ent_id, 1, rt.vfe_ent_id, 0, 0);
+    (void)setup_media_link(mfd, rt.csiphy_ent_id, 1, rt.csid_ent_id, 0, 0);
+    close(mfd);
+}
+
+static void stop_v4l2_pipeline_locked(ElishCameraDevice *dev) {
+    /* 必须在 VIDIOC_STREAMOFF（会切断 ov13b10 与 CCI 共享电源/时钟）之前，
+     * 趁 CCI 总线仍处于供电活跃态，先把 VCM 音圈柔和微步归零并关闭 lens_fd。
+     * 否则归零 I2C 全部超时失败，随后 dw9714 直接断电会让音圈从对焦位硬砸回机械零点发出震响。
+     */
+    bool was_active = (dev->video_fd >= 0 || dev->lens_fd >= 0 || dev->sensor_fd >= 0 || dev->v4l2_streaming);
+    if (dev->lens_fd >= 0) {
+        set_vcm_focus_dac(dev, 0);
+        uint64_t now = monotonic_ns();
+        if (dev->af_vcm_busy_until_ns > now) {
+            uint64_t rem_us = std::min<uint64_t>((dev->af_vcm_busy_until_ns - now) / 1000ULL, 150000ULL);
+            usleep((useconds_t)rem_us);
+        }
+        close(dev->lens_fd);
+        dev->lens_fd = -1;
+    }
     if (dev->video_fd >= 0) {
         if (dev->v4l2_streaming) {
             int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -318,44 +348,63 @@ void stop_v4l2_pipeline(ElishCameraDevice *dev) {
         close(dev->video_fd);
         dev->video_fd = -1;
     }
-    /* 必须在关闭 sensor_fd（切断共享供电与 CCI 时钟）之前，先把 VCM 音圈柔和归零并关闭 lens_fd，
-     * 防止镜头断电瞬间从对焦位硬砸回机械零点发声并触发内核 dw9714 27 次 I2C write fail 超时。
-     */
-    if (dev->lens_fd >= 0) {
-        set_vcm_focus_dac(dev, 0);
-        close(dev->lens_fd);
-        dev->lens_fd = -1;
-    }
     if (dev->sensor_fd >= 0) { close(dev->sensor_fd); dev->sensor_fd = -1; }
     if (dev->cam_torch_on) {
         write_flash_torch_hw(false);
         dev->cam_torch_on = false;
     }
+    if (was_active) {
+        MediaGraphRoute rt;
+        {
+            std::lock_guard<std::mutex> lk(g_hal_mtx);
+            rt = (dev->cam_id >= 0 && dev->cam_id < 2) ? g_routes[dev->cam_id] : MediaGraphRoute {};
+        }
+        disable_dynamic_media_links(rt);
+        g_last_pipe_stop_ns = monotonic_ns();
+    }
+}
+
+void stop_v4l2_pipeline(ElishCameraDevice *dev) {
+    std::lock_guard<std::mutex> plk(g_cam_pipe_mtx);
+    stop_v4l2_pipeline_locked(dev);
 }
 
 void set_vcm_focus_dac(ElishCameraDevice *dev, int32_t dac) {
     if (dev->lens_fd < 0) return;
     int32_t target = std::clamp(dac, dev->focus_min, dev->focus_max);
-    int32_t cur = dev->focus_cur;
-    /* 主线 dw9714.c 使用无硬件斜率阻尼的直推模式 (S=0x0)，大步跳变会导致 VCM 弹簧共振发声；
-     * 改为 24 DAC / 800us 软件微步斜坡移动，显著抑制线圈共振与撞击声。
-     */
-    if (cur >= dev->focus_min && cur <= dev->focus_max && abs(target - cur) > 24) {
-        int32_t step = (target > cur) ? 24 : -24;
-        while (abs(target - cur) > 24) {
-            cur += step;
-            struct v4l2_control c { V4L2_CID_FOCUS_ABSOLUTE, cur };
-            if (ioctl(dev->lens_fd, VIDIOC_S_CTRL, &c) != 0) break;
-            dev->focus_cur = cur;
-            usleep(800);
-        }
+    /* 内核 dw9714 已开启硬件 LSC 阻尼 (S=0x5)；硬件斜坡执行期间芯片会静默忽略新 I2C 写入，
+     * 因此禁止用户态高频微步轰炸，改用单次直写并在写入前等待上一次硬件斜坡完成。 */
+    uint64_t now = monotonic_ns();
+    if (dev->af_vcm_busy_until_ns > now) {
+        uint64_t wait_us = std::min<uint64_t>((dev->af_vcm_busy_until_ns - now) / 1000ULL, 250000ULL);
+        usleep((useconds_t)wait_us);
     }
+    int32_t delta = abs(target - dev->focus_cur);
     struct v4l2_control ctrl { V4L2_CID_FOCUS_ABSOLUTE, target };
-    if (ioctl(dev->lens_fd, VIDIOC_S_CTRL, &ctrl) == 0) dev->focus_cur = target;
+    if (ioctl(dev->lens_fd, VIDIOC_S_CTRL, &ctrl) == 0) {
+        dev->focus_cur = target;
+    }
+    /* 按实测 DW9714/CN3927 LSC 速率 (~0.35ms/DAC + 15ms 机械阻尼余量) 推算硬件到位时刻 */
+    uint64_t lsc_ns = (delta > 0)
+        ? std::min<uint64_t>((uint64_t)delta * 400000ULL + 15000000ULL, 280000000ULL)
+        : 0ULL;
+    uint64_t done_ns = monotonic_ns() + lsc_ns;
+    dev->af_vcm_busy_until_ns = done_ns;
+    dev->af_move_done_ns = done_ns;
 }
 
 bool start_v4l2_pipeline(ElishCameraDevice *dev) {
-    stop_v4l2_pipeline(dev);
+    std::lock_guard<std::mutex> plk(g_cam_pipe_mtx);
+    stop_v4l2_pipeline_locked(dev);
+
+    /* 快速前后摄切换时确保 PM8008 供电轨、TITAN_TOP_GDSC 与 CCI 总线完成下电回落 */
+    uint64_t now_ns = monotonic_ns();
+    if (g_last_pipe_stop_ns != 0 && now_ns >= g_last_pipe_stop_ns) {
+        uint64_t diff_ns = now_ns - g_last_pipe_stop_ns;
+        if (diff_ns < kCameraSwitchSettleNs) {
+            usleep((useconds_t)((kCameraSwitchSettleNs - diff_ns) / 1000ULL));
+        }
+    }
 
     MediaGraphRoute rt;
     {
@@ -369,112 +418,153 @@ bool start_v4l2_pipeline(ElishCameraDevice *dev) {
     }
 
     const SensorSpec &spec = kSensorSpecs[dev->cam_id];
-    int mfd = open(rt.media_dev.c_str(), O_RDWR | O_CLOEXEC);
-    if (mfd < 0) {
-        ALOGE("open(%s) failed: %s", rt.media_dev.c_str(), strerror(errno));
-        return false;
-    }
-    bool ok = setup_media_link(mfd, rt.sensor_ent_id, 0, rt.csiphy_ent_id, 0, MEDIA_LNK_FL_ENABLED) &&
-              setup_media_link(mfd, rt.csiphy_ent_id, 1, rt.csid_ent_id, 0, MEDIA_LNK_FL_ENABLED) &&
-              setup_media_link(mfd, rt.csid_ent_id, 1, rt.vfe_ent_id, 0, MEDIA_LNK_FL_ENABLED);
-    close(mfd);
-    if (!ok) return false;
 
     auto try_open_and_stream = [&](uint32_t try_w, uint32_t try_h) -> bool {
-        if (!set_subdev_pad_fmt(rt.sensor_subdev, 0, try_w, try_h, spec.mbus_code) ||
-            !set_subdev_pad_fmt(rt.csiphy_subdev, 0, try_w, try_h, spec.mbus_code) ||
-            !set_subdev_pad_fmt(rt.csiphy_subdev, 1, try_w, try_h, spec.mbus_code) ||
-            !set_subdev_pad_fmt(rt.csid_subdev, 0, try_w, try_h, spec.mbus_code) ||
-            !set_subdev_pad_fmt(rt.csid_subdev, 1, try_w, try_h, spec.mbus_code) ||
-            !set_subdev_pad_fmt(rt.vfe_subdev, 0, try_w, try_h, spec.mbus_code) ||
-            !set_subdev_pad_fmt(rt.vfe_subdev, 1, try_w, try_h, spec.mbus_code)) {
-            return false;
-        }
-
-        dev->video_fd = open(rt.video_dev.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-        if (dev->video_fd < 0) {
-            ALOGE("open(%s) failed: %s", rt.video_dev.c_str(), strerror(errno));
-            return false;
-        }
-
-        struct v4l2_format vfmt {};
-        vfmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-        vfmt.fmt.pix_mp.width = try_w;
-        vfmt.fmt.pix_mp.height = try_h;
-        vfmt.fmt.pix_mp.pixelformat = spec.v4l2_pixfmt;
-        vfmt.fmt.pix_mp.field = V4L2_FIELD_NONE;
-        vfmt.fmt.pix_mp.num_planes = 1;
-        if (ioctl(dev->video_fd, VIDIOC_S_FMT, &vfmt) < 0) {
-            ALOGE("VIDIOC_S_FMT(%s %ux%u) failed: %s", rt.video_dev.c_str(), try_w, try_h, strerror(errno));
-            stop_v4l2_pipeline(dev);
-            return false;
-        }
-        dev->active_raw_w = vfmt.fmt.pix_mp.width;
-        dev->active_raw_h = vfmt.fmt.pix_mp.height;
-        dev->raw_stride = vfmt.fmt.pix_mp.plane_fmt[0].bytesperline;
-        dev->raw_pixfmt = vfmt.fmt.pix_mp.pixelformat;
-
-        struct v4l2_requestbuffers req {};
-        req.count = 4;
-        req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-        req.memory = V4L2_MEMORY_MMAP;
-        if (ioctl(dev->video_fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 2) {
-            ALOGE("VIDIOC_REQBUFS failed: %s", strerror(errno));
-            stop_v4l2_pipeline(dev);
-            return false;
-        }
-
-        dev->v4l2_bufs.resize(req.count);
-        for (uint32_t i = 0; i < req.count; ++i) {
-            struct v4l2_plane planes[1] {};
-            struct v4l2_buffer vbuf {};
-            vbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-            vbuf.memory = V4L2_MEMORY_MMAP;
-            vbuf.index = i;
-            vbuf.length = 1;
-            vbuf.m.planes = planes;
-            if (ioctl(dev->video_fd, VIDIOC_QUERYBUF, &vbuf) < 0) {
-                stop_v4l2_pipeline(dev);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (attempt > 0) {
+                usleep(60000);
+            }
+            int mfd = open(rt.media_dev.c_str(), O_RDWR | O_CLOEXEC);
+            if (mfd < 0) {
+                ALOGE("open(%s) failed: %s", rt.media_dev.c_str(), strerror(errno));
                 return false;
             }
-            void *ptr = mmap(nullptr, planes[0].length, PROT_READ | PROT_WRITE, MAP_SHARED,
-                             dev->video_fd, planes[0].m.mem_offset);
-            if (ptr == MAP_FAILED) {
-                stop_v4l2_pipeline(dev);
-                return false;
-            }
-            dev->v4l2_bufs[i] = {ptr, planes[0].length};
-            if (ioctl(dev->video_fd, VIDIOC_QBUF, &vbuf) < 0) {
-                stop_v4l2_pipeline(dev);
-                return false;
-            }
-        }
+            bool ok = setup_media_link(mfd, rt.sensor_ent_id, 0, rt.csiphy_ent_id, 0, MEDIA_LNK_FL_ENABLED) &&
+                      setup_media_link(mfd, rt.csiphy_ent_id, 1, rt.csid_ent_id, 0, MEDIA_LNK_FL_ENABLED) &&
+                      setup_media_link(mfd, rt.csid_ent_id, 1, rt.vfe_ent_id, 0, MEDIA_LNK_FL_ENABLED);
+            close(mfd);
+            if (!ok) continue;
 
-        int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-        if (ioctl(dev->video_fd, VIDIOC_STREAMON, &type) < 0) {
-            usleep(30000);
+            if (!set_subdev_pad_fmt(rt.sensor_subdev, 0, try_w, try_h, spec.mbus_code) ||
+                !set_subdev_pad_fmt(rt.csiphy_subdev, 0, try_w, try_h, spec.mbus_code) ||
+                !set_subdev_pad_fmt(rt.csiphy_subdev, 1, try_w, try_h, spec.mbus_code) ||
+                !set_subdev_pad_fmt(rt.csid_subdev, 0, try_w, try_h, spec.mbus_code) ||
+                !set_subdev_pad_fmt(rt.csid_subdev, 1, try_w, try_h, spec.mbus_code) ||
+                !set_subdev_pad_fmt(rt.vfe_subdev, 0, try_w, try_h, spec.mbus_code) ||
+                !set_subdev_pad_fmt(rt.vfe_subdev, 1, try_w, try_h, spec.mbus_code)) {
+                disable_dynamic_media_links(rt);
+                continue;
+            }
+
+            dev->video_fd = open(rt.video_dev.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+            if (dev->video_fd < 0) {
+                ALOGE("open(%s) failed: %s", rt.video_dev.c_str(), strerror(errno));
+                disable_dynamic_media_links(rt);
+                continue;
+            }
+
+            struct v4l2_format vfmt {};
+            vfmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+            vfmt.fmt.pix_mp.width = try_w;
+            vfmt.fmt.pix_mp.height = try_h;
+            vfmt.fmt.pix_mp.pixelformat = spec.v4l2_pixfmt;
+            vfmt.fmt.pix_mp.field = V4L2_FIELD_NONE;
+            vfmt.fmt.pix_mp.num_planes = 1;
+            if (ioctl(dev->video_fd, VIDIOC_S_FMT, &vfmt) < 0) {
+                ALOGE("VIDIOC_S_FMT(%s %ux%u) failed: %s", rt.video_dev.c_str(), try_w, try_h, strerror(errno));
+                stop_v4l2_pipeline_locked(dev);
+                continue;
+            }
+            dev->active_raw_w = vfmt.fmt.pix_mp.width;
+            dev->active_raw_h = vfmt.fmt.pix_mp.height;
+            dev->raw_stride = vfmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+            dev->raw_pixfmt = vfmt.fmt.pix_mp.pixelformat;
+
+            /* 使用 3 帧 V4L2 环形队列（较 4 帧减少 1 帧排队延迟，降低预览与 AF 扫焦相位滞后） */
+            struct v4l2_requestbuffers req {};
+            req.count = 3;
+            req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+            req.memory = V4L2_MEMORY_MMAP;
+            if (ioctl(dev->video_fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 2) {
+                ALOGE("VIDIOC_REQBUFS failed: %s", strerror(errno));
+                stop_v4l2_pipeline_locked(dev);
+                continue;
+            }
+
+            dev->v4l2_bufs.resize(req.count);
+            bool buf_ok = true;
+            for (uint32_t i = 0; i < req.count; ++i) {
+                struct v4l2_plane planes[1] {};
+                struct v4l2_buffer vbuf {};
+                vbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+                vbuf.memory = V4L2_MEMORY_MMAP;
+                vbuf.index = i;
+                vbuf.length = 1;
+                vbuf.m.planes = planes;
+                if (ioctl(dev->video_fd, VIDIOC_QUERYBUF, &vbuf) < 0) {
+                    buf_ok = false;
+                    break;
+                }
+                void *ptr = mmap(nullptr, planes[0].length, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                 dev->video_fd, planes[0].m.mem_offset);
+                if (ptr == MAP_FAILED) {
+                    buf_ok = false;
+                    break;
+                }
+                dev->v4l2_bufs[i] = {ptr, planes[0].length};
+                if (ioctl(dev->video_fd, VIDIOC_QBUF, &vbuf) < 0) {
+                    buf_ok = false;
+                    break;
+                }
+            }
+            if (!buf_ok) {
+                stop_v4l2_pipeline_locked(dev);
+                continue;
+            }
+
+            /* 在 VIDIOC_STREAMON 之前先写入缓存/保守曝光与模拟增益：主线传感器驱动在 start_streaming
+             * 内调用 v4l2_ctrl_handler_setup() 将其直接写入寄存器，彻底消除开镜首帧默认最大曝光白闪。 */
+            dev->sensor_fd = open(rt.sensor_subdev.c_str(), O_RDWR | O_CLOEXEC);
+            init_sensor_ae_controls(dev->cam_id, dev->sensor_fd, dev->isp);
+
+            int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
             if (ioctl(dev->video_fd, VIDIOC_STREAMON, &type) < 0) {
-                ALOGW("VIDIOC_STREAMON(%s %ux%u) failed: %s", rt.video_dev.c_str(), try_w, try_h, strerror(errno));
-                stop_v4l2_pipeline(dev);
-                return false;
+                ALOGW("VIDIOC_STREAMON(%s %ux%u attempt=%d) failed: %s",
+                      rt.video_dev.c_str(), try_w, try_h, attempt, strerror(errno));
+                stop_v4l2_pipeline_locked(dev);
+                continue;
             }
+            dev->v4l2_streaming = true;
+
+            /* 丢弃传感器上电冷启的首 2 帧残帧，消除快速前后切换时的首帧花屏/绿屏 */
+            for (int drop = 0; drop < kStartupDiscardFrames; ++drop) {
+                struct pollfd dpfd { dev->video_fd, POLLIN, 0 };
+                if (poll(&dpfd, 1, 250) <= 0 || !(dpfd.revents & POLLIN)) break;
+                struct v4l2_plane dplanes[1] {};
+                struct v4l2_buffer dbuf {};
+                dbuf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+                dbuf.memory = V4L2_MEMORY_MMAP;
+                dbuf.length = 1;
+                dbuf.m.planes = dplanes;
+                if (ioctl(dev->video_fd, VIDIOC_DQBUF, &dbuf) == 0) {
+                    ioctl(dev->video_fd, VIDIOC_QBUF, &dbuf);
+                }
+            }
+            return true;
         }
-        return true;
+        return false;
     };
 
     if (!try_open_and_stream(spec.raw_width, spec.raw_height) &&
         !try_open_and_stream(spec.raw_width / 2, spec.raw_height / 2)) {
         return false;
     }
-    dev->v4l2_streaming = true;
-
-    /* 打开传感器子设备查询曝光/增益有效范围并赋予舒适的室内外初始值 */
-    dev->sensor_fd = open(rt.sensor_subdev.c_str(), O_RDWR | O_CLOEXEC);
-    init_sensor_ae_controls(dev->sensor_fd, dev->isp);
 
     if (dev->cam_id == 0 && !rt.lens_subdev.empty()) {
         dev->lens_fd = open(rt.lens_subdev.c_str(), O_RDWR | O_CLOEXEC);
         if (dev->lens_fd >= 0) {
+            /* 物理音圈每次上电都位于 0 位，必须从 0 开始软件微步爬坡，避免开镜首帧硬跳发出震响 */
+            dev->focus_cur = 0;
+            dev->af_post_settle = 0;
+            dev->af_blur_streak = 0;
+            dev->af_local_only = false;
+            dev->af_ref_sharpness = 0.0;
+            dev->af_ref_luma = 0.0;
+            dev->af_last_scan_frame = 0;
+            dev->af_vcm_busy_until_ns = 0;
+            dev->af_move_done_ns = 0;
+            dev->af_wait_frames = 0;
+            dev->af_roi_valid = false;
             struct v4l2_queryctrl qfoc {};
             qfoc.id = V4L2_CID_FOCUS_ABSOLUTE;
             if (ioctl(dev->lens_fd, VIDIOC_QUERYCTRL, &qfoc) == 0 && qfoc.maximum > qfoc.minimum) {
@@ -497,7 +587,7 @@ bool start_v4l2_pipeline(ElishCameraDevice *dev) {
     }
 
     ALOGI("Camera %d streaming active (%ux%u stride=%u)",
-          dev->cam_id, spec.raw_width, spec.raw_height, dev->raw_stride);
+          dev->cam_id, dev->active_raw_w, dev->active_raw_h, dev->raw_stride);
     return true;
 }
 

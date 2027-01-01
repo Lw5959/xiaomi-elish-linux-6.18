@@ -15,6 +15,19 @@ WIFI_PNO_PAUSED=0
 WIFI_IDLE_SUPPLICANT=
 WIFI_WAIT_SECONDS=4
 SCREEN_PERF_STATE="active"
+GUARD_TICK=0
+SYSUI_PID=""
+
+pin_systemui_display() {
+  if [ -n "$SYSUI_PID" ] && [ -d "/proc/$SYSUI_PID" ]; then
+    return 0
+  fi
+  SYSUI_PID=$(pidof com.android.systemui 2>/dev/null)
+  if [ -n "$SYSUI_PID" ]; then
+    echo "$SYSUI_PID" > /dev/cpuctl/display/cgroup.procs 2>/dev/null || true
+    echo "$SYSUI_PID" > /dev/cpuset/display-performance/cgroup.procs 2>/dev/null || true
+  fi
+}
 
 # 这里的 QCA6390 只支持 WoW 网络检测，ath11k 没有 sched_scan_start。
 # 仅在息屏时避开失败闹钟；未来驱动若提供 PNO，则沿用框架策略。
@@ -86,15 +99,24 @@ while true; do
       touch /data/system/.elish618_anim_init_v7 2>/dev/null || true
     fi
     # 覆盖原厂 init.rc 写回的 watermark_scale_factor=1/384、swappiness=100 与低频保底
+    /debug_ramdisk/resetprop -n persist.sys.perfdebug.monitor.enable 0 2>/dev/null || true
     elish_apply_vm_tuning
     apply_perf_floors active
+    pin_systemui_display
+    tune_irq_affinity
     SCREEN_PERF_STATE="active"
     chmod 0666 /dev/media* /dev/video* /dev/v4l-subdev* /dev/snd/* /sys/class/leds/*/brightness /sys/class/leds/*/max_brightness 2>/dev/null || true
     (
       sleep 5
+      /debug_ramdisk/resetprop -n persist.sys.perfdebug.monitor.enable 0 2>/dev/null || true
       elish_apply_vm_tuning
       if [ "$(cat /sys/class/backlight/ktz8866-backlight/bl_power 2>/dev/null)" = 0 ]; then
         apply_perf_floors active
+      fi
+      sp=$(pidof com.android.systemui 2>/dev/null)
+      if [ -n "$sp" ]; then
+        echo "$sp" > /dev/cpuctl/display/cgroup.procs 2>/dev/null || true
+        echo "$sp" > /dev/cpuset/display-performance/cgroup.procs 2>/dev/null || true
       fi
       chmod 0666 /dev/media* /dev/video* /dev/v4l-subdev* /dev/snd/* /sys/class/leds/*/brightness /sys/class/leds/*/max_brightness 2>/dev/null || true
     ) &
@@ -155,26 +177,46 @@ while true; do
     ) &
     logk "locked SurfaceFlinger activeConfig=0 (120Hz), initialized fast animation/blur, disabled aicr, and tuned Wi-Fi (tx=off, rps=fe, cc=cubic, ps=off)"
   fi
-  # 开机早期即刻守护 THP、内存水位与 swappiness，防止 vendor.watermark_scale_factor=384 或 init.rc swappiness=100 诱发解锁换页风暴。
-  [ "$(cat /proc/sys/vm/watermark_scale_factor 2>/dev/null)" != "100" ] && echo 100 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
-  [ "$(cat /proc/sys/vm/min_free_kbytes 2>/dev/null)" != "32768" ] && echo 32768 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
-  [ "$(cat /proc/sys/vm/page-cluster 2>/dev/null)" != "0" ] && echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
-  [ "$(cat /proc/sys/vm/swappiness 2>/dev/null)" != "10" ] && elish_apply_vm_tuning
-  case "$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null)" in
-    *"[madvise]"*) ;;
-    *) elish_apply_vm_tuning ;;
-  esac
-  [ "$(cat /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null)" != "5000" ] && echo 5000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
-  # 常驻守护拥塞控制、uclamp 保底并随屏幕开关切换 CPU/GPU/UFS 保底频率
+  # 热点轮询全部使用 mksh 内建 read（零 fork/exec），低频巡检按 5 秒节拍执行，消除每秒派生 19 个 cat/sh 的 CPU 毛刺。
+  GUARD_TICK=$((GUARD_TICK + 1))
+  if [ "$BOOT_TUNED" -eq 0 ] || [ $((GUARD_TICK % 5)) -eq 0 ]; then
+    read -r _v < /proc/sys/vm/watermark_scale_factor 2>/dev/null && [ "$_v" != "150" ] && echo 150 > /proc/sys/vm/watermark_scale_factor 2>/dev/null || true
+    read -r _v < /proc/sys/vm/min_free_kbytes 2>/dev/null && [ "$_v" != "49152" ] && echo 49152 > /proc/sys/vm/min_free_kbytes 2>/dev/null || true
+    read -r _v < /proc/sys/vm/compaction_proactiveness 2>/dev/null && [ "$_v" != "30" ] && echo 30 > /proc/sys/vm/compaction_proactiveness 2>/dev/null || true
+    read -r _v < /proc/sys/vm/page-cluster 2>/dev/null && [ "$_v" != "0" ] && echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
+    read -r _v < /proc/sys/vm/swappiness 2>/dev/null && [ "$_v" != "30" ] && elish_apply_vm_tuning
+    read -r _v < /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || _v=""
+    case "$_v" in
+      *"[madvise]"*) ;;
+      *) elish_apply_vm_tuning ;;
+    esac
+    read -r _v < /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null && [ "$_v" != "1000" ] && echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms 2>/dev/null || true
+  fi
+  # 常驻守护拥塞控制、uclamp/cpuset 保底并随屏幕开关切换 CPU/GPU/UFS 保底频率
   if [ "$BOOT_TUNED" -eq 1 ]; then
-    [ "$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null)" != "cubic" ] && echo cubic > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true
-    for cg in top-app foreground foreground_window; do
-      ucf="/dev/cpuctl/$cg/cpu.uclamp.min"
-      [ -f "$ucf" ] && [ "$(cat "$ucf" 2>/dev/null)" = "0.00" ] && echo 45 > "$ucf" 2>/dev/null || true
-    done
-    [ -f /dev/cpuctl/display/cpu.uclamp.min ] && [ "$(cat /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null)" != "60.00" ] && echo 60 > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null || true
-    [ -f /dev/cpuctl/display/cpu.shares ] && [ "$(cat /dev/cpuctl/display/cpu.shares 2>/dev/null)" != "5120" ] && echo 5120 > /dev/cpuctl/display/cpu.shares 2>/dev/null || true
-    blp=$(cat /sys/class/backlight/ktz8866-backlight/bl_power 2>/dev/null)
+    if [ $((GUARD_TICK % 5)) -eq 0 ]; then
+      read -r _v < /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null && [ "$_v" != "cubic" ] && echo cubic > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || true
+      for cg in top-app foreground_window; do
+        ucf="/dev/cpuctl/$cg/cpu.uclamp.min"
+        lsf="/dev/cpuctl/$cg/cpu.uclamp.latency_sensitive"
+        [ -f "$ucf" ] && read -r _v < "$ucf" 2>/dev/null && [ "$_v" = "0.00" ] && echo 45 > "$ucf" 2>/dev/null || true
+        [ -f "$lsf" ] && read -r _v < "$lsf" 2>/dev/null && [ "$_v" != "1" ] && echo 1 > "$lsf" 2>/dev/null || true
+      done
+      [ -f /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive ] && read -r _v < /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive 2>/dev/null && [ "$_v" != "0" ] && echo 0 > /dev/cpuctl/foreground/cpu.uclamp.latency_sensitive 2>/dev/null || true
+      # display 组由 elish618_power 在 60(基线) 与 82(突发) 间动态切换，仅在被外部清零时兜底恢复 60
+      [ -f /dev/cpuctl/display/cpu.uclamp.min ] && read -r _v < /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null && [ "$_v" = "0.00" ] && echo 60 > /dev/cpuctl/display/cpu.uclamp.min 2>/dev/null || true
+      [ -f /dev/cpuctl/display/cpu.uclamp.latency_sensitive ] && read -r _v < /dev/cpuctl/display/cpu.uclamp.latency_sensitive 2>/dev/null && [ "$_v" != "1" ] && echo 1 > /dev/cpuctl/display/cpu.uclamp.latency_sensitive 2>/dev/null || true
+      [ -f /dev/cpuctl/display/cpu.shares ] && read -r _v < /dev/cpuctl/display/cpu.shares 2>/dev/null && [ "$_v" != "5120" ] && echo 5120 > /dev/cpuctl/display/cpu.shares 2>/dev/null || true
+      if [ "$SCREEN_PERF_STATE" = "active" ] && [ -f /dev/cpuset/top-app/cpus ]; then
+        read -r _tuc < /dev/cpuctl/top-app/cpu.uclamp.min 2>/dev/null || _tuc=""
+        if [ "$_tuc" != "20.00" ] && [ "$_tuc" != "0.00" ]; then
+          read -r _v < /dev/cpuset/top-app/cpus 2>/dev/null && [ "$_v" != "4-7" ] && echo 4-7 > /dev/cpuset/top-app/cpus 2>/dev/null || true
+        fi
+        pin_systemui_display
+      fi
+    fi
+    blp=""
+    read -r blp < /sys/class/backlight/ktz8866-backlight/bl_power 2>/dev/null || true
     if [ "$blp" = "0" ] && [ "$SCREEN_PERF_STATE" != "active" ]; then
       apply_perf_floors active
       run_iw dev wlan0 set power_save off || true
@@ -265,21 +307,25 @@ while true; do
   fi
   # 当 WifiManager 将 wlan0 从 DOWN 拉起到 UP 或动态创建 p2p-p2p0-* 时，自动关闭损坏的 TX 硬件校验和卸载、开启多核 RPS 并抑制亮屏省电
   if [ -f /sys/class/net/wlan0/flags ]; then
-    ensure_p2p0
-    for rq0 in /sys/class/net/wlan*/queues/rx-0/rps_cpus /sys/class/net/p2p*/queues/rx-0/rps_cpus; do
-      if [ -f "$rq0" ] && [ "$(cat "$rq0" 2>/dev/null)" != "fe" ]; then
-        ifn=${rq0#/sys/class/net/}
-        ifn=${ifn%%/queues/*}
-        tune_wifi_netdev "$ifn"
-      fi
-    done
-    wflags=$(cat /sys/class/net/wlan0/flags 2>/dev/null)
+    wflags=""
+    read -r wflags < /sys/class/net/wlan0/flags 2>/dev/null || true
+    if [ $((GUARD_TICK % 5)) -eq 0 ] || [ ! -d /sys/class/net/p2p0 ]; then
+      ensure_p2p0
+      for rq0 in /sys/class/net/wlan*/queues/rx-0/rps_cpus /sys/class/net/p2p*/queues/rx-0/rps_cpus; do
+        if [ -f "$rq0" ] && read -r _rqv < "$rq0" 2>/dev/null && [ "$_rqv" != "fe" ]; then
+          ifn=${rq0#/sys/class/net/}
+          ifn=${ifn%%/queues/*}
+          tune_wifi_netdev "$ifn"
+        fi
+      done
+    fi
     case "$wflags" in
       *[13579bBdDfF])
         if [ "$WLAN_WAS_UP" -eq 0 ]; then
           WLAN_WAS_UP=1
           WIFI_PS_TICK=0
           tune_wifi_netdev wlan0
+          tune_irq_affinity
         elif [ "$SCREEN_PERF_STATE" = "active" ]; then
           WIFI_PS_TICK=$((WIFI_PS_TICK + 1))
           if [ "$WIFI_PS_TICK" -ge 15 ]; then

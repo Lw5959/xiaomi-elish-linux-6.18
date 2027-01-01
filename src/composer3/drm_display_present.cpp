@@ -163,15 +163,17 @@ static void add_plane_props(drmModeAtomicReqPtr req, const DrmPlaneInfo& pinfo,
 }
 
 static bool assign_planes_for_layers(const std::vector<DrmPlaneInfo>& planes,
+                                     size_t max_count,
                                      const std::vector<DrmPlaneLayer>& layers,
                                      std::vector<int>* plane_to_layer) {
-    plane_to_layer->assign(planes.size(), -1);
-    std::vector<bool> used(planes.size(), false);
+    const size_t n = std::min(planes.size(), max_count);
+    plane_to_layer->assign(n, -1);
+    std::vector<bool> used(n, false);
     // 优先把需要 YUV 解码或硬件缩放的图层分配到 VIG 平面（has_yuv_scaler），其余图层优先使用 DMA 平面，避免浪费 VIG。
     for (size_t li = 0; li < layers.size(); li++) {
         if (!layers[li].needs_vig) continue;
         bool placed = false;
-        for (size_t pi = 0; pi < planes.size(); pi++) {
+        for (size_t pi = 0; pi < n; pi++) {
             if (!used[pi] && planes[pi].has_yuv_scaler) {
                 used[pi] = true;
                 (*plane_to_layer)[pi] = (int)li;
@@ -184,7 +186,7 @@ static bool assign_planes_for_layers(const std::vector<DrmPlaneInfo>& planes,
     for (size_t li = 0; li < layers.size(); li++) {
         if (layers[li].needs_vig) continue;
         bool placed = false;
-        for (size_t pi = 0; pi < planes.size(); pi++) {
+        for (size_t pi = 0; pi < n; pi++) {
             if (!used[pi] && !planes[pi].has_yuv_scaler) {
                 used[pi] = true;
                 (*plane_to_layer)[pi] = (int)li;
@@ -193,7 +195,7 @@ static bool assign_planes_for_layers(const std::vector<DrmPlaneInfo>& planes,
             }
         }
         if (!placed) {
-            for (size_t pi = 0; pi < planes.size(); pi++) {
+            for (size_t pi = 0; pi < n; pi++) {
                 if (!used[pi]) {
                     used[pi] = true;
                     (*plane_to_layer)[pi] = (int)li;
@@ -209,13 +211,14 @@ static bool assign_planes_for_layers(const std::vector<DrmPlaneInfo>& planes,
 
 bool DrmDisplay::test_planes_unlocked(const std::vector<DrmPlaneLayer>& plane_layers) {
     if (fd < 0 || !powered_on || !modeset_done || boot_splash_active_) return false;
-    if (plane_layers.empty() || plane_layers.size() > planes.size()) return false;
+    const size_t n = primary_plane_limit_unlocked();
+    if (plane_layers.empty() || plane_layers.size() > n) return false;
     std::vector<int> map;
-    if (!assign_planes_for_layers(planes, plane_layers, &map)) return false;
+    if (!assign_planes_for_layers(planes, n, plane_layers, &map)) return false;
 
     drmModeAtomicReqPtr req = drmModeAtomicAlloc();
     if (!req) return false;
-    for (size_t i = 0; i < planes.size(); i++) {
+    for (size_t i = 0; i < n; i++) {
         const DrmPlaneLayer* layer = (map[i] >= 0) ? &plane_layers[map[i]] : nullptr;
         add_plane_props(req, planes[i], crtc_id, layer, false);
     }
@@ -225,13 +228,14 @@ bool DrmDisplay::test_planes_unlocked(const std::vector<DrmPlaneLayer>& plane_la
 }
 
 int DrmDisplay::present_planes_unlocked(const std::vector<DrmPlaneLayer>& plane_layers, bool is_mixed) {
-    if (fd < 0 || !powered_on || plane_layers.empty() || plane_layers.size() > planes.size()) {
+    const size_t n = primary_plane_limit_unlocked();
+    if (fd < 0 || !powered_on || plane_layers.empty() || plane_layers.size() > n) {
         return -1;
     }
     // 唤醒首帧或启动动画过滤期走单平面 clientTarget 路径，不走多平面。
     if (!modeset_done || boot_splash_active_) return -1;
     std::vector<int> map;
-    if (!assign_planes_for_layers(planes, plane_layers, &map)) return -1;
+    if (!assign_planes_for_layers(planes, n, plane_layers, &map)) return -1;
 
     auto build_multi_req = [&](int32_t* out_fence_ptr) -> drmModeAtomicReqPtr {
         drmModeAtomicReqPtr req = drmModeAtomicAlloc();
@@ -240,7 +244,18 @@ int DrmDisplay::present_planes_unlocked(const std::vector<DrmPlaneLayer>& plane_
             drmModeAtomicAddProperty(req, crtc_id, prop_crtc_out_fence,
                                      (uint64_t)(uintptr_t)out_fence_ptr);
         }
-        for (size_t i = 0; i < planes.size(); i++) {
+        if (ctm_dirty_) {
+            if (prop_crtc_degamma_lut) {
+                drmModeAtomicAddProperty(req, crtc_id, prop_crtc_degamma_lut, degamma_lut_blob_id);
+            }
+            if (prop_crtc_ctm) {
+                drmModeAtomicAddProperty(req, crtc_id, prop_crtc_ctm, ctm_blob_id);
+            }
+            if (prop_crtc_gamma_lut) {
+                drmModeAtomicAddProperty(req, crtc_id, prop_crtc_gamma_lut, gamma_lut_blob_id);
+            }
+        }
+        for (size_t i = 0; i < n; i++) {
             const DrmPlaneLayer* layer = (map[i] >= 0) ? &plane_layers[map[i]] : nullptr;
             add_plane_props(req, planes[i], crtc_id, layer, true);
         }
@@ -316,6 +331,7 @@ int DrmDisplay::present_planes_unlocked(const std::vector<DrmPlaneLayer>& plane_
     if (out_fence >= 0) {
         prev_out_fence = dup(out_fence);
     }
+    ctm_dirty_ = false;
 
     active_fb_ids.clear();
     for (const auto& l : plane_layers) {
@@ -410,6 +426,17 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
             drmModeAtomicAddProperty(r, crtc_id, prop_crtc_active, 1);
             drmModeAtomicAddProperty(r, crtc_id, prop_crtc_mode_id, mode_blob_id);
         }
+        if (allow_modeset || ctm_dirty_) {
+            if (prop_crtc_degamma_lut) {
+                drmModeAtomicAddProperty(r, crtc_id, prop_crtc_degamma_lut, degamma_lut_blob_id);
+            }
+            if (prop_crtc_ctm) {
+                drmModeAtomicAddProperty(r, crtc_id, prop_crtc_ctm, ctm_blob_id);
+            }
+            if (prop_crtc_gamma_lut) {
+                drmModeAtomicAddProperty(r, crtc_id, prop_crtc_gamma_lut, gamma_lut_blob_id);
+            }
+        }
         if (prop_crtc_out_fence && out_fence_ptr) {
             drmModeAtomicAddProperty(r, crtc_id, prop_crtc_out_fence,
                                      (uint64_t)(uintptr_t)out_fence_ptr);
@@ -433,8 +460,9 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
             if (p0.has_alpha) drmModeAtomicAddProperty(r, p0.plane_id, p0.prop_alpha, 0xffff);
             if (p0.has_blend_mode) drmModeAtomicAddProperty(r, p0.plane_id, p0.prop_blend_mode, p0.blend_none);
             if (p0.has_rotation) drmModeAtomicAddProperty(r, p0.plane_id, p0.prop_rotation, 1);
-            // 切回单平面客户端合成时关闭其余叠加平面，避免上一帧残留图层。
-            for (size_t i = 1; i < planes.size(); i++) {
+            // 切回单平面客户端合成时关闭其余主屏叠加平面（保留给 Writeback 的末位平面不触碰）。
+            const size_t lim = primary_plane_limit_unlocked();
+            for (size_t i = 1; i < lim; i++) {
                 add_plane_props(r, planes[i], crtc_id, nullptr, false);
             }
         }
@@ -525,6 +553,7 @@ int DrmDisplay::present_slot_unlocked(int32_t slot, int acquire_fence) {
     }
 
     modeset_done = true;
+    ctm_dirty_ = false;
     active_fb_ids.clear();
     active_fb_ids.push_back(fb.fb_id);
     active_fb_id = fb.fb_id;
@@ -568,6 +597,11 @@ bool DrmDisplay::set_power(bool on) {
     // 唤醒只接受新提交的客户帧。第一次 present 同时启用 CRTC 和图层，
     // 不复用息屏前的应用画面，不提交额外的常驻黑帧。
     if (!on && modeset_done.load()) {
+        // 先关闭背光再停 DSI 视频流与面板电源，避免 170ms modeset 拆链期间面板闪白。
+        if (applied_brightness_ != 0) {
+            write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", "0");
+            applied_brightness_ = 0;
+        }
         drmModeAtomicReqPtr req = drmModeAtomicAlloc();
         if (!req) return false;
         if (!planes.empty()) {
@@ -590,6 +624,7 @@ bool DrmDisplay::set_power(bool on) {
         }
         // DRM 已依次通知触控、关背光和停流。亮度归零保证下次只在首帧后点亮。
         write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", "0");
+        applied_brightness_ = 0;
         modeset_done.store(false);
         boot_splash_active_ = false;
         active_fb_ids.clear();
@@ -604,19 +639,221 @@ bool DrmDisplay::set_power(bool on) {
 }
 
 void DrmDisplay::apply_brightness_unlocked() {
+    if (applied_brightness_ == last_brightness_) return;
     char value[16];
     snprintf(value, sizeof(value), "%d", last_brightness_);
-    if (!write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", value))
+    if (write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", value)) {
+        applied_brightness_ = last_brightness_;
+    } else {
         ALOGE("backlight write: %s", strerror(errno));
+    }
 }
 
 void DrmDisplay::set_brightness(float b) {
-    if (!(b > 0.0f)) return;
     std::lock_guard<std::mutex> lk(drm_mtx);
+    if (!(b > 0.0f)) {
+        // Android 熄屏/降到 0 亮度时立即熄灭背光，同时保留 last_brightness_ 供下次唤醒恢复。
+        if (powered_on && modeset_done && applied_brightness_ != 0) {
+            if (write_sysfs_str("/sys/class/backlight/ktz8866-backlight/brightness", "0")) {
+                applied_brightness_ = 0;
+            }
+        }
+        return;
+    }
     b = std::min(b, 1.0f);
-    // 保持 KTZ8866 的低亮线性区和正常亮度曲线。
-    last_brightness_ = b < 0.015f
-        ? std::max(1, (int)lroundf(b * 853.0f / 0.015f))
-        : 550 + (int)lroundf(powf(b, 0.38f) * 1497.0f);
+    // KTZ8866 在 BL_CFG1=0x33（硬件指数映射，I_out ∝ 1.003040572^code，500:1 动态范围）下的
+    // 精确解析反函数，使 Android 线性亮度输入 b∈(0,1] 对应线性物理光输出，全程平滑无折点。
+    static const float kInvLog500 = 1.0f / logf(500.0f);
+    const float mapped = 2047.0f * logf(1.0f + 499.0f * b) * kInvLog500;
+    last_brightness_ = std::clamp((int)lroundf(mapped), 1, 2047);
     if (powered_on && modeset_done) apply_brightness_unlocked();
+}
+
+void DrmDisplay::commit_ctm_only_unlocked() {
+    if (fd < 0 || !powered_on || !modeset_done || !ctm_dirty_) return;
+    if (prev_out_fence >= 0) {
+        (void)wait_fence_fd_ms(prev_out_fence, 20);
+    }
+    drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+    if (!req) return;
+    if (prop_crtc_degamma_lut) {
+        drmModeAtomicAddProperty(req, crtc_id, prop_crtc_degamma_lut, degamma_lut_blob_id);
+    }
+    if (prop_crtc_ctm) {
+        drmModeAtomicAddProperty(req, crtc_id, prop_crtc_ctm, ctm_blob_id);
+    }
+    if (prop_crtc_gamma_lut) {
+        drmModeAtomicAddProperty(req, crtc_id, prop_crtc_gamma_lut, gamma_lut_blob_id);
+    }
+    int ret = drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_NONBLOCK, nullptr);
+    drmModeAtomicFree(req);
+    if (ret == 0) {
+        ctm_dirty_ = false;
+    }
+}
+
+/* DPU6 Writeback (wb_2) 虚拟时序与尺寸上限（主线 dpu_6_0_sm8250.h maxlinewidth=4096） */
+static constexpr int32_t  kWbMaxDimension     = 4096;
+static constexpr uint32_t kWbDefaultRefreshHz = 60;
+static constexpr uint16_t kWbHFrontPorch      = 16;
+static constexpr uint16_t kWbHSyncWidth       = 16;
+static constexpr uint16_t kWbHBackPorch       = 32;
+static constexpr uint16_t kWbVFrontPorch      = 4;
+static constexpr uint16_t kWbVSyncWidth       = 4;
+static constexpr uint16_t kWbVBackPorch       = 8;
+static constexpr int      kWbFenceTimeoutMs   = 50;
+
+bool DrmDisplay::setup_writeback_unlocked(int32_t w, int32_t h) {
+    if (!wb_supported || fd < 0 || w <= 0 || h <= 0 || w > kWbMaxDimension || h > kWbMaxDimension || planes.size() < 2) {
+        return false;
+    }
+    if (wb_active) teardown_writeback_unlocked();
+
+    /* 先将主屏末位平面从 crtc-0 腾出，避免与 Writeback crtc-1 产生平面争用 */
+    if (powered_on && modeset_done) {
+        const DrmPlaneInfo& wb_plane = planes.back();
+        drmModeAtomicReqPtr detach = drmModeAtomicAlloc();
+        if (detach) {
+            add_plane_props(detach, wb_plane, crtc_id, nullptr, false);
+            (void)drmModeAtomicCommit(fd, detach, 0, nullptr);
+            drmModeAtomicFree(detach);
+        }
+    }
+
+    drmModeModeInfo wb_mode {};
+    wb_mode.hdisplay    = (uint16_t)w;
+    wb_mode.hsync_start = (uint16_t)(w + kWbHFrontPorch);
+    wb_mode.hsync_end   = (uint16_t)(wb_mode.hsync_start + kWbHSyncWidth);
+    wb_mode.htotal      = (uint16_t)(wb_mode.hsync_end + kWbHBackPorch);
+    wb_mode.vdisplay    = (uint16_t)h;
+    wb_mode.vsync_start = (uint16_t)(h + kWbVFrontPorch);
+    wb_mode.vsync_end   = (uint16_t)(wb_mode.vsync_start + kWbVSyncWidth);
+    wb_mode.vtotal      = (uint16_t)(wb_mode.vsync_end + kWbVBackPorch);
+    wb_mode.vrefresh    = kWbDefaultRefreshHz;
+    wb_mode.clock       = (uint32_t)(((uint64_t)wb_mode.htotal * wb_mode.vtotal * kWbDefaultRefreshHz) / 1000ULL);
+    snprintf(wb_mode.name, sizeof(wb_mode.name), "%dx%d_wb", w, h);
+
+    uint32_t blob_id = 0;
+    if (drmModeCreatePropertyBlob(fd, &wb_mode, sizeof(wb_mode), &blob_id) != 0 || blob_id == 0) {
+        ALOGE("DPU Writeback mode blob(%dx%d) failed: %s", w, h, strerror(errno));
+        return false;
+    }
+
+    wb_mode_blob_id = blob_id;
+    wb_width = w;
+    wb_height = h;
+    wb_active = true;
+    wb_modeset_done = false;
+    ALOGI("DPU6 Writeback virtual display created (%dx%d conn=%u crtc=%u plane=%u)",
+          w, h, wb_conn_id, wb_crtc_id, planes.back().plane_id);
+    return true;
+}
+
+void DrmDisplay::teardown_writeback_unlocked() {
+    if (!wb_active) return;
+    if (wb_prev_out_fence >= 0) {
+        (void)wait_fence_fd_ms(wb_prev_out_fence, 50);
+        close(wb_prev_out_fence);
+        wb_prev_out_fence = -1;
+    }
+    if (fd >= 0 && wb_modeset_done) {
+        drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+        if (req) {
+            add_plane_props(req, planes.back(), wb_crtc_id, nullptr, false);
+            drmModeAtomicAddProperty(req, wb_conn_id, prop_wb_conn_crtc_id, 0);
+            drmModeAtomicAddProperty(req, wb_conn_id, prop_wb_fb_id, 0);
+            drmModeAtomicAddProperty(req, wb_crtc_id, prop_wb_crtc_active, 0);
+            drmModeAtomicAddProperty(req, wb_crtc_id, prop_wb_crtc_mode_id, 0);
+            (void)drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+            drmModeAtomicFree(req);
+        }
+    }
+    if (wb_mode_blob_id && fd >= 0) {
+        drmModeDestroyPropertyBlob(fd, wb_mode_blob_id);
+        wb_mode_blob_id = 0;
+    }
+    destroy_fb_unlocked(wb_out_fb);
+    for (auto& fb : wb_slots) destroy_fb_unlocked(fb);
+    wb_active = false;
+    wb_modeset_done = false;
+    wb_width = 0;
+    wb_height = 0;
+    ALOGI("DPU6 Writeback virtual display destroyed");
+}
+
+int DrmDisplay::present_writeback_unlocked(const DrmFb& src_fb, int src_fence,
+                                           const DrmFb& dst_fb, int dst_fence) {
+    if (!wb_active || fd < 0 || src_fb.fb_id == 0 || dst_fb.fb_id == 0 || planes.size() < 2) {
+        return -1;
+    }
+    if (dst_fence >= 0) {
+        (void)wait_fence_fd_ms(dst_fence, kWbFenceTimeoutMs);
+    }
+    if (wb_prev_out_fence >= 0) {
+        (void)wait_fence_fd_ms(wb_prev_out_fence, kWbFenceTimeoutMs);
+        close(wb_prev_out_fence);
+        wb_prev_out_fence = -1;
+    }
+
+    const DrmPlaneInfo& wb_plane = planes.back();
+    DrmPlaneLayer pl {};
+    pl.fb_id      = src_fb.fb_id;
+    pl.in_fence   = src_fence;
+    pl.src_x      = 0;
+    pl.src_y      = 0;
+    pl.src_w      = src_fb.width << 16;
+    pl.src_h      = src_fb.height << 16;
+    pl.crtc_x     = 0;
+    pl.crtc_y     = 0;
+    pl.crtc_w     = (uint32_t)wb_width;
+    pl.crtc_h     = (uint32_t)wb_height;
+    pl.zpos       = 0;
+    pl.alpha      = 0xffff;
+    pl.blend_mode = DRM_LAYER_BLEND_NONE;
+    pl.rotation   = DRM_MODE_ROTATE_0;
+
+    int32_t out_fence = -1;
+    drmModeAtomicReqPtr req = drmModeAtomicAlloc();
+    if (!req) return -1;
+    drmModeAtomicAddProperty(req, wb_conn_id, prop_wb_conn_crtc_id, wb_crtc_id);
+    drmModeAtomicAddProperty(req, wb_conn_id, prop_wb_fb_id, dst_fb.fb_id);
+    if (prop_wb_out_fence) {
+        drmModeAtomicAddProperty(req, wb_conn_id, prop_wb_out_fence,
+                                 (uint64_t)(uintptr_t)&out_fence);
+    }
+    drmModeAtomicAddProperty(req, wb_crtc_id, prop_wb_crtc_active, 1);
+    drmModeAtomicAddProperty(req, wb_crtc_id, prop_wb_crtc_mode_id, wb_mode_blob_id);
+    add_plane_props(req, wb_plane, wb_crtc_id, &pl, true);
+
+    uint32_t flags = wb_modeset_done ? DRM_MODE_ATOMIC_NONBLOCK : DRM_MODE_ATOMIC_ALLOW_MODESET;
+    int ret = drmModeAtomicCommit(fd, req, flags, nullptr);
+    drmModeAtomicFree(req);
+    if (ret != 0 && wb_modeset_done) {
+        /* 某些帧切分辨率或首帧后写回需重新带 ALLOW_MODESET */
+        if (out_fence >= 0) close(out_fence);
+        out_fence = -1;
+        req = drmModeAtomicAlloc();
+        if (!req) return -1;
+        drmModeAtomicAddProperty(req, wb_conn_id, prop_wb_conn_crtc_id, wb_crtc_id);
+        drmModeAtomicAddProperty(req, wb_conn_id, prop_wb_fb_id, dst_fb.fb_id);
+        if (prop_wb_out_fence) {
+            drmModeAtomicAddProperty(req, wb_conn_id, prop_wb_out_fence,
+                                     (uint64_t)(uintptr_t)&out_fence);
+        }
+        drmModeAtomicAddProperty(req, wb_crtc_id, prop_wb_crtc_active, 1);
+        drmModeAtomicAddProperty(req, wb_crtc_id, prop_wb_crtc_mode_id, wb_mode_blob_id);
+        add_plane_props(req, wb_plane, wb_crtc_id, &pl, true);
+        ret = drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+        drmModeAtomicFree(req);
+    }
+    if (ret != 0) {
+        ALOGW("DPU6 Writeback commit(%dx%d) failed: %s", wb_width, wb_height, strerror(errno));
+        if (out_fence >= 0) close(out_fence);
+        return -1;
+    }
+    wb_modeset_done = true;
+    if (out_fence >= 0) {
+        wb_prev_out_fence = dup(out_fence);
+    }
+    return out_fence;
 }

@@ -103,8 +103,11 @@ struct panel_info {
 	struct gpio_desc *reset_gpio;
 	struct backlight_device *backlight;
 	struct regulator *vddio;
+	struct mutex ctrl_lock;
 	int wake_irq;
 	bool vddio_retained;
+	bool prepared;
+	u8 cabc_mode;
 };
 
 struct panel_desc {
@@ -1154,6 +1157,73 @@ static bool is_elish(struct panel_info *p)
 	return p->desc == &elish_boe_desc || p->desc == &elish_csot_desc;
 }
 
+/* NT36523 elish 原厂 DTBO CABC 寄存器与命令参数（BOE 35_02_0b 与 CSOT 42_02_0a 一致） */
+#define NT36523_REG_CMD_PAGE		0xff
+#define NT36523_PAGE_USER		0x10
+#define NT36523_REG_CABC_CTRL		0xb9
+#define NT36523_CABC_OFF_PRE		0x04
+#define NT36523_CABC_OFF_POST		0x02
+#define NT36523_CABC_OFF		0x00
+#define NT36523_CABC_UI			0x01
+#define NT36523_CABC_STILL		0x02
+#define NT36523_CABC_MOVIE		0x03
+
+static int elish_apply_cabc_locked(struct panel_info *p)
+{
+	static const struct elish_command cabc_off_cmds[] = {
+		{ MIPI_DSI_DCS_SHORT_WRITE_PARAM, 0, 0, 2, { NT36523_REG_CMD_PAGE, NT36523_PAGE_USER } },
+		{ MIPI_DSI_DCS_SHORT_WRITE_PARAM, 0, 0, 2, { NT36523_REG_CABC_CTRL, NT36523_CABC_OFF_PRE } },
+		{ MIPI_DSI_DCS_SHORT_WRITE_PARAM, 0, 0, 2, { MIPI_DCS_WRITE_POWER_SAVE, NT36523_CABC_OFF } },
+		{ MIPI_DSI_DCS_SHORT_WRITE_PARAM, 1, 0, 2, { NT36523_REG_CABC_CTRL, NT36523_CABC_OFF_POST } },
+	};
+	struct elish_command cabc_on_cmds[] = {
+		{ MIPI_DSI_DCS_SHORT_WRITE_PARAM, 0, 0, 2, { NT36523_REG_CMD_PAGE, NT36523_PAGE_USER } },
+		{ MIPI_DSI_DCS_SHORT_WRITE_PARAM, 1, 0, 2, { MIPI_DCS_WRITE_POWER_SAVE, p->cabc_mode } },
+	};
+
+	if (!is_elish(p) || !p->prepared)
+		return 0;
+	if (p->cabc_mode == NT36523_CABC_OFF)
+		return elish_send(p, cabc_off_cmds, ARRAY_SIZE(cabc_off_cmds));
+	return elish_send(p, cabc_on_cmds, ARRAY_SIZE(cabc_on_cmds));
+}
+
+static ssize_t cabc_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct panel_info *p = dev_get_drvdata(dev);
+	u8 val;
+
+	mutex_lock(&p->ctrl_lock);
+	val = p->cabc_mode;
+	mutex_unlock(&p->ctrl_lock);
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t cabc_mode_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct panel_info *p = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &val);
+	if (ret || val > NT36523_CABC_MOVIE)
+		return -EINVAL;
+
+	mutex_lock(&p->ctrl_lock);
+	p->cabc_mode = (u8)val;
+	ret = elish_apply_cabc_locked(p);
+	mutex_unlock(&p->ctrl_lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(cabc_mode);
+
+static struct attribute *elish_panel_attrs[] = {
+	&dev_attr_cabc_mode.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(elish_panel);
+
 static int nt36523_enable(struct drm_panel *panel)
 {
 	static const struct elish_command pen_120hz[] = {
@@ -1162,10 +1232,17 @@ static int nt36523_enable(struct drm_panel *panel)
 		{ MIPI_DSI_DCS_SHORT_WRITE_PARAM, 1, 0, 2, { 0xff, 0x10 } },
 	};
 	struct panel_info *p = to_panel_info(panel);
+	int ret;
 
 	if (!is_elish(p))
 		return 0;
-	return elish_send(p, pen_120hz, ARRAY_SIZE(pen_120hz));
+	mutex_lock(&p->ctrl_lock);
+	p->prepared = true;
+	ret = elish_send(p, pen_120hz, ARRAY_SIZE(pen_120hz));
+	if (!ret && p->cabc_mode != NT36523_CABC_OFF)
+		ret = elish_apply_cabc_locked(p);
+	mutex_unlock(&p->ctrl_lock);
+	return ret;
 }
 
 static int nt36523_sleep(struct drm_panel *panel)
@@ -1206,6 +1283,9 @@ static int nt36523_unprepare(struct drm_panel *panel)
 	int ret;
 
 	if (is_elish(p)) {
+		mutex_lock(&p->ctrl_lock);
+		p->prepared = false;
+		mutex_unlock(&p->ctrl_lock);
 		msm_dsi_stop_video(p->dsi[0]);
 		msm_dsi_stop_video(p->dsi[1]);
 		ret = elish_send(p, off, ARRAY_SIZE(off));
@@ -1381,6 +1461,7 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 	}
 
 	pinfo->dsi[0] = dsi;
+	mutex_init(&pinfo->ctrl_lock);
 	mipi_dsi_set_drvdata(dsi, pinfo);
 
 	ret = of_drm_get_panel_orientation(dev->of_node, &pinfo->orientation);
@@ -1440,6 +1521,7 @@ static struct mipi_dsi_driver nt36523_driver = {
 	.driver = {
 		.name = "panel-novatek-nt36523",
 		.of_match_table = nt36523_of_match,
+		.dev_groups = elish_panel_groups,
 	},
 };
 module_mipi_dsi_driver(nt36523_driver);

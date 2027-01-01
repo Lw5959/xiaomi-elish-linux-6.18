@@ -12,6 +12,7 @@ ELISH_KSU="${ELISH_KSU:-0}"
 KSU_TAG="v3.3.2"
 KSU_GIT_VERSION="2767"
 KSU_TARBALL_SHA256="a4e14f76f04569cc18cb32b8b6b75c3c4613d2964b75ddf19eafa4edeb47e4b3"
+KSUINIT_SHA256="3136bb33b578d4629fa7473052479935d245f8b0117ae2a98afbb3708eba07eb"
 DIST_DIR="${ELISH_DIST_DIR:-${ROOT_DIR}/dist}"
 SIGNING_ARGS=()
 CACHE_ARGS=()
@@ -54,13 +55,21 @@ printf '%s  %s\n' b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf5
 tar -xJf "$REGDB_ARCHIVE" -C "${ROOT_DIR}/firmware" --strip-components=1 \
   "$REGDB/regulatory.db" "$REGDB/regulatory.db.p7s"
 
-if [ "${ELISH_KSU}" = "1" ]; then
+if [ "${ELISH_KSU}" = "1" ] || [ "${ELISH_KSU}" = "lkm" ]; then
   mkdir -p "${ROOT_DIR}/build/ksu"
   KSU_ARCHIVE="${ROOT_DIR}/build/ksu/KernelSU-${KSU_TAG}.tar.gz"
   if [ ! -s "${KSU_ARCHIVE}" ]; then
     curl -fL --remove-on-error "https://github.com/tiann/KernelSU/archive/refs/tags/${KSU_TAG}.tar.gz" -o "${KSU_ARCHIVE}"
   fi
   printf '%s  %s\n' "${KSU_TARBALL_SHA256}" "${KSU_ARCHIVE}" | shasum -a 256 -c -
+fi
+if [ "${ELISH_KSU}" = "lkm" ]; then
+  KSUINIT_BIN="${ROOT_DIR}/build/ksu/ksuinit-aarch64"
+  if [ ! -s "${KSUINIT_BIN}" ]; then
+    curl -fL --remove-on-error "https://github.com/tiann/KernelSU/releases/download/${KSU_TAG}/ksuinit-aarch64" -o "${KSUINIT_BIN}"
+    chmod +x "${KSUINIT_BIN}"
+  fi
+  printf '%s  %s\n' "${KSUINIT_SHA256}" "${KSUINIT_BIN}" | shasum -a 256 -c -
 fi
 
 docker run --rm \
@@ -153,6 +162,8 @@ make O=\"\${OUT}\" ARCH=arm64 defconfig
 ./scripts/kconfig/merge_config.sh -m -O \"\${OUT}\" \"\${OUT}/.config\" /host-config/elish-6.18.32-android.fragment
 if [ \"\${ELISH_KSU}\" = \"1\" ]; then
   ./scripts/kconfig/merge_config.sh -m -O \"\${OUT}\" \"\${OUT}/.config\" /host-config/elish-6.18.32-ksu.fragment
+elif [ \"\${ELISH_KSU}\" = \"lkm\" ]; then
+  ./scripts/kconfig/merge_config.sh -m -O \"\${OUT}\" \"\${OUT}/.config\" /host-config/elish-6.18.32-ksu-lkm.fragment
 fi
 ./scripts/config --file \"\${OUT}/.config\" --set-str MODULE_SIG_KEY \"\${ELISH_SIGNING_KEY:-certs/signing_key.pem}\"
 make O=\"\${OUT}\" ARCH=arm64 olddefconfig
@@ -170,7 +181,14 @@ for opt in DRM_PANEL_NOVATEK_NT36523 OF_DYNAMIC OF_OVERLAY BACKLIGHT_KTZ8866 BT_
 done
 grep -E '^(CONFIG_LOCALVERSION|CONFIG_ARM64_VA_BITS|CONFIG_QCOM_TZMEM_MODE_|CONFIG_QCOM_QSEECOM|CONFIG_DRM_MSM=|CONFIG_ANDROID_BINDER_IPC|CONFIG_LRU_GEN|CONFIG_DRM_PANEL_NOVATEK_NT36523|CONFIG_BACKLIGHT_KTZ8866|CONFIG_BATTERY_BQ27XXX_I2C|CONFIG_SCSI_UFS_QCOM|CONFIG_ATH11K_PCI|CONFIG_BT_HCIUART_QCA|CONFIG_ZRAM|CONFIG_EROFS_FS|CONFIG_F2FS_FS|CONFIG_DEFAULT_BBR|CONFIG_PSTORE_CONSOLE|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_SHA256)=' \"\${OUT}/.config\" | sort
 
-if ! { grep -q '^CONFIG_MODULE_SIG=y$' \"\${OUT}/.config\" && grep -q '^CONFIG_MODULE_SIG_FORCE=y$' \"\${OUT}/.config\" &&
+if [ \"\${ELISH_KSU}\" = \"lkm\" ]; then
+  if ! { grep -q '^CONFIG_MODULE_SIG=y$' \"\${OUT}/.config\" && grep -q '^# CONFIG_MODULE_SIG_FORCE is not set$' \"\${OUT}/.config\" &&
+         grep -q '^CONFIG_MODULE_SIG_ALL=y$' \"\${OUT}/.config\" && grep -q '^CONFIG_MODULE_SIG_SHA256=y$' \"\${OUT}/.config\" &&
+         grep -q '^CONFIG_KPROBES=y$' \"\${OUT}/.config\" && grep -q '^CONFIG_KALLSYMS_ALL=y$' \"\${OUT}/.config\"; }; then
+    echo '错误: LKM 模式所需配置（KPROBES / KALLSYMS_ALL / 非强制 MODULE_SIG）未生效。' >&2
+    exit 1
+  fi
+elif ! { grep -q '^CONFIG_MODULE_SIG=y$' \"\${OUT}/.config\" && grep -q '^CONFIG_MODULE_SIG_FORCE=y$' \"\${OUT}/.config\" &&
        grep -q '^CONFIG_MODULE_SIG_ALL=y$' \"\${OUT}/.config\" && grep -q '^CONFIG_MODULE_SIG_SHA256=y$' \"\${OUT}/.config\"; }; then
   echo '错误: 内核模块强制签名配置未生效。' >&2
   exit 1
@@ -203,7 +221,9 @@ KSU_MAKE_ARGS=()
 if [ \"\${ELISH_KSU}\" = \"1\" ]; then
   grep -qx 'CONFIG_KSU=y' \"\${OUT}/.config\" || { echo '错误: CONFIG_KSU=y 未生效。' >&2; exit 1; }
   make -j${JOBS} O=\"\${OUT}\" ARCH=arm64 headers
-  KSU_MAKE_ARGS=(KSU_GIT_VERSION_VALID=1 KSU_GIT_VERSION=\"\${KSU_GIT_VERSION}\")
+  KSU_MAKE_ARGS=(GIT=/bin/true KSU_GIT_VERSION_VALID=1 KSU_GIT_VERSION=\"\${KSU_GIT_VERSION}\")
+elif [ \"\${ELISH_KSU}\" = \"lkm\" ]; then
+  make -j${JOBS} O=\"\${OUT}\" ARCH=arm64 headers
 fi
 make -j${JOBS} O=\"\${OUT}\" ARCH=arm64 \${KSU_MAKE_ARGS[@]+\"\${KSU_MAKE_ARGS[@]}\"} Image Image.gz modules
 if [ \"\${ELISH_KSU}\" = \"1\" ]; then
@@ -251,6 +271,44 @@ build_external_module ashmem_elish ashmem_linux
 build_external_module dual_fuel_gauge elish_dual_fg
 # 原厂 5.2 固件使用旧版注册协议。保持系统其余 SCM 客户端的内存配置不变。
 bash /src/qtee/build.sh \"\${SRC}\" \"\${OUT}\" \"\${SIGNING_KEY}\" /work
+
+if [ \"\${ELISH_KSU}\" = \"lkm\" ]; then
+  echo \"==> 独立编译 KernelSU \${KSU_TAG} 官方 LKM 模块 kernelsu.ko (KSU_VERSION=\$((30000 + KSU_GIT_VERSION)))...\"
+  KSU_LKM_DIR=/work/ksu-lkm-build
+  rm -rf \"\${KSU_LKM_DIR}\"
+  mkdir -p \"\${KSU_LKM_DIR}\"
+  tar -xzf \"/host-build/ksu/KernelSU-\${KSU_TAG}.tar.gz\" --strip-components=1 -C \"\${KSU_LKM_DIR}\" \
+    \"KernelSU-\${KSU_TAG#v}/kernel\" \"KernelSU-\${KSU_TAG#v}/uapi\"
+  # 上游 KernelSU v3.3.2 未给所有内部函数写前置声明，保持 0 警告编译。
+  sed -i '1i ccflags-y += -Wno-missing-declarations' \"\${KSU_LKM_DIR}/kernel/Kbuild\"
+  # 为 kernelsu.ko 生成仅含本机 vmlinux 未导出符号的临时 symvers（对齐官方 ksuinit 查 /proc/kallsyms），
+  # 无需放宽 modpost 告警即可严格校验全部符号存在且保持 0 警告编译；主线其他模块不受影响。
+  awk '{print \$3}' \"\${OUT}/System.map\" | sort -u > \"\${KSU_LKM_DIR}/vmlinux_syms.txt\"
+  awk '{print \$2}' \"\${OUT}/Module.symvers\" | sort -u > \"\${KSU_LKM_DIR}/exported_syms.txt\"
+  comm -23 \"\${KSU_LKM_DIR}/vmlinux_syms.txt\" \"\${KSU_LKM_DIR}/exported_syms.txt\" \
+    | awk '{printf \"0x00000000\\t%s\\tvmlinux\\tEXPORT_SYMBOL_GPL\\t\\n\", \$1}' \
+    > \"\${KSU_LKM_DIR}/vmlinux_kallsyms.symvers\"
+  make -j${JOBS} -C \"\${SRC}\" O=\"\${OUT}\" ARCH=arm64 \
+    M=\"\${KSU_LKM_DIR}/kernel\" MO=\"\${KSU_LKM_DIR}/kernel\" \
+    CONFIG_KSU=m KBUILD_EXTRA_SYMBOLS=\"\${KSU_LKM_DIR}/vmlinux_kallsyms.symvers\" \
+    GIT=/bin/true KSU_GIT_VERSION_VALID=1 KSU_GIT_VERSION=\"\${KSU_GIT_VERSION}\" \
+    modules
+  \${CROSS_COMPILE:-aarch64-linux-gnu-}strip --strip-debug \"\${KSU_LKM_DIR}/kernel/kernelsu.ko\" 2>/dev/null \
+    || llvm-strip --strip-debug \"\${KSU_LKM_DIR}/kernel/kernelsu.ko\"
+  # 二次核对 kernelsu.ko 全部未定义符号均存在于本机 System.map。
+  \${CROSS_COMPILE:-aarch64-linux-gnu-}nm -u \"\${KSU_LKM_DIR}/kernel/kernelsu.ko\" | awk '{print \$NF}' | sort -u > /tmp/ksu_lkm_undef.txt
+  MISSING_SYMS=\$(comm -23 /tmp/ksu_lkm_undef.txt \"\${KSU_LKM_DIR}/vmlinux_syms.txt\")
+  if [ -n \"\${MISSING_SYMS}\" ]; then
+    echo '错误: kernelsu.ko 存在本机内核缺失的未定义符号:' >&2
+    echo \"\${MISSING_SYMS}\" >&2
+    exit 1
+  fi
+  echo \"==> kernelsu.ko 符号完整性校验通过 (\$(wc -l < /tmp/ksu_lkm_undef.txt) 个外部符号全部命中 System.map)\"
+  cp \"\${KSU_LKM_DIR}/kernel/kernelsu.ko\" /host-dist/kernelsu.ko
+  cp /host-build/ksu/ksuinit-aarch64 /host-dist/ksuinit-aarch64
+  chmod 0755 /host-dist/ksuinit-aarch64
+fi
+
 if [ -z \"\${ELISH_SIGNING_KEY:-}\" ]; then
   wipe_signing_key
   trap - EXIT
@@ -264,6 +322,9 @@ staged_modules=(
   \"\${MOD_STAGE}/lib/modules/\${KREL}/kernel/drivers/media/platform/qcom/venus/venus-core.ko\"
   \"\${MOD_STAGE}/lib/modules/\${KREL}/kernel/drivers/media/platform/qcom/venus/venus-dec.ko\"
   \"\${MOD_STAGE}/lib/modules/\${KREL}/kernel/drivers/media/platform/qcom/venus/venus-enc.ko\"
+  \"\${MOD_STAGE}/lib/modules/\${KREL}/kernel/drivers/media/platform/qcom/camss/qcom-camss-icp.ko\"
+  \"\${MOD_STAGE}/lib/modules/\${KREL}/kernel/drivers/media/platform/qcom/camss/qcom-camss-bps.ko\"
+  \"\${MOD_STAGE}/lib/modules/\${KREL}/kernel/drivers/media/platform/qcom/camss/qcom-camss-ipe.ko\"
   /work/ashmem_elish-build/ashmem_linux.ko
   /work/dual_fuel_gauge-build/elish_dual_fg.ko
   /work/qcomtee.ko

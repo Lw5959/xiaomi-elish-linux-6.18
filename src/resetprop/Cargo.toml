@@ -1,0 +1,17 @@
+[package]
+name = "elish618_resetprop"
+version = "1.0.0"
+edition = "2024"
+description = "Standalone Magisk-free Android system property tool for Xiaomi Pad 5 Pro (elish)"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+prop-rs-android = { git = "https://github.com/KernelSU2/ksu_props", rev = "f5c0e7385634e417092aee53611d9447033045de" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

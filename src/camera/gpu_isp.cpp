@@ -12,6 +12,7 @@
  */
 
 #include "camera_common.h"
+#include "camera_chromatix_elish.h"
 #include "camera_isp_shaders.inc"
 
 #define VK_NO_PROTOTYPES 1
@@ -48,12 +49,15 @@ struct Pass1Push {
 struct Pass2Push {
     uint32_t w;
     uint32_t h;
-    float inv_2sigma_y2;
-    float inv_2sigma_c2;
+    float inv_2sigma_y2_log2;
+    float inv_2sigma_c2_log2;
     float sharp_strength;
     float coring;
     uint32_t compute_af;
-    uint32_t pad0;
+    float tnr_alpha;
+    float inv_2sigma_t2_log2;
+    uint32_t af_roi_xy0;
+    uint32_t af_roi_xy1;
 };
 
 struct Pass3Push {
@@ -213,8 +217,10 @@ public:
             !ensure_buf(stats_buf_, 64ULL,
                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                         true, true) ||
+            !ensure_buf(calib_buf_, sizeof(GpuIspCalibBlock), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false) ||
             !ensure_buf(rgba_p1_, rgba_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, false) ||
             !ensure_buf(rgba_p2_, rgba_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, false) ||
+            !ensure_buf(rgba_prev_, (VkDeviceSize)prev_w * prev_h * 4ULL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, false) ||
             !ensure_buf(out_buf_, out_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, true)) {
             return false;
         }
@@ -230,24 +236,50 @@ public:
         int def_flip = (dev->cam_id >= 0 && dev->cam_id < 2) ? kSensorSpecs[dev->cam_id].default_flip : 0;
         uint32_t flip_mask = (uint32_t)(get_prop_int(flip_key, def_flip) & 3);
 
-        /* 轻亮度保细节、强色度去彩斑，避免高增益下出现油画涂抹感 */
+        /* 增益自适应 5x5 空域降噪 + 3D 时域降噪 + Coring 锐化：
+         * 低 ISO 保留锐利细节，高 ISO 显著放大亮度/色度带宽并抑制 USM 锐化避免放大颗粒 */
         float gain_span = (float)std::max(1, dev->isp.max_gain - dev->isp.min_gain);
         float gain_norm = std::clamp((float)(dev->isp.cur_gain - dev->isp.min_gain) / gain_span, 0.0f, 1.0f);
-        float sigma_y = 0.016f + 0.022f * gain_norm;
-        float sigma_c = 0.080f + 0.060f * gain_norm;
+        float sigma_y = 0.030f + 0.068f * gain_norm;
+        float sigma_c = 0.140f + 0.160f * gain_norm;
+        float sharp_prev = 0.28f * (1.0f - 0.72f * gain_norm);
+        float coring_prev = 0.018f + 0.042f * gain_norm;
+
+        /* 构造并上传本帧原厂 Chromatix 实时标定块（17x13x3 LSC + 多色温 CCM + Gamma16） */
+        const bool use_chromatix = (get_prop_int("persist.elish618.cam.chromatix", 1) != 0);
+        const float black_level = use_chromatix ? 60.0f : 64.0f;
+        GpuIspCalibBlock calib_blk {};
+        build_gpu_isp_calib(dev->cam_id, dev->isp.r_gain, dev->isp.b_gain, gain_norm,
+                            use_chromatix, &calib_blk);
+        memcpy(calib_buf_.mapped, &calib_blk, sizeof(calib_blk));
+        flush_buf(calib_buf_, sizeof(calib_blk));
 
         /* 2. 先跑预览管线（若本帧含预览流，或需要更新 3A/AF 统计） */
         bool ran_preview_isp = false;
         if (need_preview || !need_still) {
+            /* 对焦扫焦期间关闭 TNR，防止焦点移动时的历史帧残影拉偏清晰度或产生拖尾 */
+            bool can_tnr = prev_valid_ && prev_cam_id_ == dev->cam_id &&
+                           prev_w_ == prev_w && prev_h_ == prev_h &&
+                           dev->isp.frame_idx >= 1 && !dev->af_scanning;
+            float tnr_alpha = can_tnr ? (0.25f + 0.30f * gain_norm) : 0.0f;
+            float sigma_t = 0.045f + 0.055f * gain_norm;
+            uint32_t af_xy0 = 0U, af_xy1 = 0U;
+            if (dev->cam_id == 0 && dev->af_roi_valid &&
+                dev->af_roi_x1 > dev->af_roi_x0 + 16 && dev->af_roi_y1 > dev->af_roi_y0 + 16) {
+                af_xy0 = ((dev->af_roi_y0 & 0xffffU) << 16) | (dev->af_roi_x0 & 0xffffU);
+                af_xy1 = ((dev->af_roi_y1 & 0xffffU) << 16) | (dev->af_roi_x1 & 0xffffU);
+            }
+
             if (!run_isp_stages(rw, rh, raw_stride, prev_w, prev_h, is_bggr, 0U,
-                                dev->isp.r_gain, dev->isp.b_gain,
-                                sigma_y, sigma_c, 0.35f, 0.015f,
-                                (dev->cam_id == 0) ? 1U : 0U)) {
+                                black_level, dev->isp.r_gain, dev->isp.b_gain,
+                                sigma_y, sigma_c, sharp_prev, coring_prev,
+                                (dev->cam_id == 0) ? 1U : 0U, tnr_alpha, sigma_t,
+                                af_xy0, af_xy1)) {
                 return false;
             }
             ran_preview_isp = true;
 
-            /* 从 GPU 3A/AF 统计回读更新 AWB、防抖拐点 AE 与后置 AF 清晰度 */
+            /* 从 GPU 3A/AF 统计回读更新 AWB、低 ISO 防抖拐点 AE 与后置 AF 清晰度 */
             invalidate_buf(stats_buf_, 64);
             const auto *st = static_cast<const uint32_t *>(stats_buf_.mapped);
             update_3a_from_stats(dev, st);
@@ -265,15 +297,27 @@ public:
                 }
                 out_bufs[t.idx].status = CAMERA3_BUFFER_STATUS_OK;
             }
+
+            /* 零拷贝乒乓交换预览输出缓冲作为下一帧 TNR 参考帧 */
+            std::swap(rgba_p2_, rgba_prev_);
+            prev_valid_ = true;
+            prev_cam_id_ = dev->cam_id;
+            prev_w_ = prev_w;
+            prev_h_ = prev_h;
         }
 
-        /* 3. 若本帧含 BLOB 拍照流，在 GPU 上执行 1:1 全分辨率 5x5 Malvar-He-Cutler + 双边降噪 + 缩放直出 NV12 */
+        /* 3. 若本帧含 BLOB 拍照流，在 GPU 上执行 1:1 全分辨率 5x5 Malvar-He-Cutler + 5x5 联合双边降噪 + 缩放直出 NV12 */
         if (need_still) {
-            /* 拍照若没有同帧预览流，先顺带刷一次预览统计（保持 3A 连续） */
             (void)ran_preview_isp;
+            float sharp_still = 0.26f * (1.0f - 0.65f * gain_norm);
+            float coring_still = 0.020f + 0.045f * gain_norm;
+            if (!ensure_buf(rgba_p2_, rgba_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, false)) {
+                return false;
+            }
             if (!run_isp_stages(rw, rh, raw_stride, rw, rh, is_bggr, 1U,
-                                dev->isp.r_gain, dev->isp.b_gain,
-                                sigma_y * 0.85f, sigma_c, 0.45f, 0.014f, 0U)) {
+                                black_level, dev->isp.r_gain, dev->isp.b_gain,
+                                sigma_y * 1.15f, sigma_c * 1.15f, sharp_still, coring_still,
+                                0U, 0.0f, 0.05f, 0U, 0U)) {
                 return false;
             }
 
@@ -297,8 +341,9 @@ public:
 
         const uint64_t elapsed_us = (monotonic_ns() - t_start_ns) / 1000ULL;
         if (dev->isp.frame_idx <= 2 || (dev->isp.frame_idx % 120) == 0 || need_still) {
-            ALOGI("Adreno GPU ISP cam%d frame=%u raw=%ux%u still=%d time=%.2fms (rg=%.2f bg=%.2f gain=%d)",
+            ALOGI("Adreno GPU ISP cam%d frame=%u raw=%ux%u still=%d chromatix=%d cct=%.0fK time=%.2fms (rg=%.2f bg=%.2f gain=%d)",
                   dev->cam_id, dev->isp.frame_idx, rw, rh, need_still ? 1 : 0,
+                  use_chromatix ? 1 : 0, calib_blk.ccm_row2[3],
                   (double)elapsed_us / 1000.0, dev->isp.r_gain, dev->isp.b_gain, dev->isp.cur_gain);
         }
         return true;
@@ -474,10 +519,10 @@ private:
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         if (vkCreateFence_(device_, &fci, nullptr, &fence_) != VK_SUCCESS) return false;
 
-        /* 3 槽位 Descriptor Set Layout（阶段 1/2 用 3 个 SSBO）与 2 槽位 Layout（阶段 3 用 2 个 SSBO） */
-        if (!create_ds_layout(3, &dsl3_) || !create_ds_layout(2, &dsl2_)) return false;
+        /* 4 槽位 Layout（阶段 1 含 Chromatix 标定块，阶段 2 含 TNR 历史帧）与 2 槽位（阶段 3） */
+        if (!create_ds_layout(4, &dsl4_) || !create_ds_layout(2, &dsl2_)) return false;
 
-        VkDescriptorPoolSize psz { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12 };
+        VkDescriptorPoolSize psz { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 };
         VkDescriptorPoolCreateInfo dpci {};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         dpci.maxSets = 4;
@@ -485,7 +530,7 @@ private:
         dpci.pPoolSizes = &psz;
         if (vkCreateDescriptorPool_(device_, &dpci, nullptr, &desc_pool_) != VK_SUCCESS) return false;
 
-        VkDescriptorSetLayout dsls[3] = { dsl3_, dsl3_, dsl2_ };
+        VkDescriptorSetLayout dsls[3] = { dsl4_, dsl4_, dsl2_ };
         VkDescriptorSet sets[3] = {};
         VkDescriptorSetAllocateInfo dsai {};
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -497,10 +542,10 @@ private:
         ds_p2_ = sets[1];
         ds_p3_ = sets[2];
 
-        if (!create_compute_pipeline(dsl3_, sizeof(Pass1Push),
+        if (!create_compute_pipeline(dsl4_, sizeof(Pass1Push),
                                      kSpvIspDemosaic3a, sizeof(kSpvIspDemosaic3a),
                                      &pl_p1_, &pipe_p1_) ||
-            !create_compute_pipeline(dsl3_, sizeof(Pass2Push),
+            !create_compute_pipeline(dsl4_, sizeof(Pass2Push),
                                      kSpvIspDenoiseSharpen, sizeof(kSpvIspDenoiseSharpen),
                                      &pl_p2_, &pipe_p2_) ||
             !create_compute_pipeline(dsl2_, sizeof(Pass3Push),
@@ -520,7 +565,7 @@ private:
     }
 
     bool create_ds_layout(uint32_t binding_count, VkDescriptorSetLayout *out_dsl) {
-        VkDescriptorSetLayoutBinding bindings[3] {};
+        VkDescriptorSetLayoutBinding bindings[4] {};
         for (uint32_t i = 0; i < binding_count; ++i) {
             bindings[i].binding = i;
             bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -677,14 +722,15 @@ private:
         vkInvalidateMappedMemoryRanges_(device_, 1, &rng);
     }
 
-    void bind_ds3(VkDescriptorSet ds, VkBuffer b0, VkBuffer b1, VkBuffer b2) {
-        VkDescriptorBufferInfo bi[3] = {
+    void bind_ds4(VkDescriptorSet ds, VkBuffer b0, VkBuffer b1, VkBuffer b2, VkBuffer b3) {
+        VkDescriptorBufferInfo bi[4] = {
             { b0, 0, VK_WHOLE_SIZE },
             { b1, 0, VK_WHOLE_SIZE },
             { b2, 0, VK_WHOLE_SIZE },
+            { b3, 0, VK_WHOLE_SIZE },
         };
-        VkWriteDescriptorSet w[3] {};
-        for (uint32_t i = 0; i < 3; ++i) {
+        VkWriteDescriptorSet w[4] {};
+        for (uint32_t i = 0; i < 4; ++i) {
             w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[i].dstSet = ds;
             w[i].dstBinding = i;
@@ -692,7 +738,7 @@ private:
             w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             w[i].pBufferInfo = &bi[i];
         }
-        vkUpdateDescriptorSets_(device_, 3, w, 0, nullptr);
+        vkUpdateDescriptorSets_(device_, 4, w, 0, nullptr);
     }
 
     void bind_ds2(VkDescriptorSet ds, VkBuffer b0, VkBuffer b1) {
@@ -725,11 +771,12 @@ private:
 
     bool run_isp_stages(uint32_t rw, uint32_t rh, uint32_t raw_stride,
                         uint32_t out_w, uint32_t out_h, bool is_bggr, uint32_t mode,
-                        float r_gain, float b_gain,
+                        float black_level, float r_gain, float b_gain,
                         float sigma_y, float sigma_c, float sharp_strength, float coring,
-                        uint32_t compute_af) {
-        bind_ds3(ds_p1_, raw_buf_.buf, rgba_p1_.buf, stats_buf_.buf);
-        bind_ds3(ds_p2_, rgba_p1_.buf, rgba_p2_.buf, stats_buf_.buf);
+                        uint32_t compute_af, float tnr_alpha, float sigma_t,
+                        uint32_t af_roi_xy0, uint32_t af_roi_xy1) {
+        bind_ds4(ds_p1_, raw_buf_.buf, rgba_p1_.buf, stats_buf_.buf, calib_buf_.buf);
+        bind_ds4(ds_p2_, rgba_p1_.buf, rgba_p2_.buf, stats_buf_.buf, rgba_prev_.buf);
 
         vkResetCommandBuffer_(cmd_buf_, 0);
         VkCommandBufferBeginInfo bi { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
@@ -744,10 +791,10 @@ private:
         p1.out_h = out_h;
         p1.is_bggr = is_bggr ? 1U : 0U;
         p1.mode = mode;
-        p1.black_level = 64.0f;
+        p1.black_level = black_level;
         p1.r_gain = std::clamp(r_gain, 0.65f, 3.0f);
         p1.b_gain = std::clamp(b_gain, 0.65f, 3.0f);
-        /* 轻度径向镜头阴影校正，避免暗光拉高四角噪声 */
+        /* 仅在 persist.elish618.cam.chromatix=0 回退模式下生效 */
         p1.lsc_k1 = 0.12f;
         p1.lsc_k2 = 0.02f;
 
@@ -766,15 +813,19 @@ private:
                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                               0, 1, &mb, 0, nullptr, 0, nullptr);
 
+        constexpr float kLog2E = 1.44269504f;
         Pass2Push p2 {};
         p2.w = out_w;
         p2.h = out_h;
-        p2.inv_2sigma_y2 = 1.0f / std::max(1e-5f, 2.0f * sigma_y * sigma_y);
-        p2.inv_2sigma_c2 = 1.0f / std::max(1e-5f, 2.0f * sigma_c * sigma_c);
+        p2.inv_2sigma_y2_log2 = kLog2E / std::max(1e-5f, 2.0f * sigma_y * sigma_y);
+        p2.inv_2sigma_c2_log2 = kLog2E / std::max(1e-5f, 2.0f * sigma_c * sigma_c);
         p2.sharp_strength = sharp_strength;
         p2.coring = coring;
         p2.compute_af = compute_af;
-        p2.pad0 = 0U;
+        p2.tnr_alpha = tnr_alpha;
+        p2.inv_2sigma_t2_log2 = kLog2E / std::max(1e-5f, 2.0f * sigma_t * sigma_t);
+        p2.af_roi_xy0 = af_roi_xy0;
+        p2.af_roi_xy1 = af_roi_xy1;
 
         vkCmdBindPipeline_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_p2_);
         vkCmdBindDescriptorSets_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pl_p2_, 0, 1, &ds_p2_, 0, nullptr);
@@ -831,43 +882,46 @@ private:
         IspState &isp = dev->isp;
         ++isp.frame_idx;
 
-        /* 每 6 帧 (~200ms，大于 OV13B10 2~3 帧 I2C 生效延迟) 阻尼更新 3A，消除曝光振荡闪烁 */
-        if ((isp.frame_idx % 6 == 0) && st[3] > 0) {
+        /* 开镜前 12 帧每 3 帧加速收敛，稳态后每 6 帧 (~200ms) 平滑更新消除曝光振荡；
+         * 对焦扫焦期间冻结 AE/AWB，确保各 DAC 档位清晰度在相同曝光与增益下可比。 */
+        const bool fast_startup = (isp.frame_idx <= 12);
+        const uint32_t stride = fast_startup ? 3U : 6U;
+        if (!dev->af_scanning && (isp.frame_idx % stride == 0) && st[3] > 0) {
             double cnt = (double)st[3];
             double avg_r = (double)st[0] / cnt;
             double avg_g = (double)st[1] / cnt;
             double avg_b = (double)st[2] / cnt;
 
             if (avg_r > 6.0 && avg_b > 6.0 && avg_g > 6.0) {
+                float awb_w = fast_startup ? 0.25f : 0.12f;
                 float target_rg = std::clamp((float)(avg_g / avg_r), 0.85f, 2.50f);
                 float target_bg = std::clamp((float)(avg_g / avg_b), 0.85f, 2.50f);
-                isp.r_gain = isp.r_gain * 0.88f + target_rg * 0.12f;
-                isp.b_gain = isp.b_gain * 0.88f + target_bg * 0.12f;
+                isp.r_gain = isp.r_gain * (1.0f - awb_w) + target_rg * awb_w;
+                isp.b_gain = isp.b_gain * (1.0f - awb_w) + target_bg * awb_w;
             }
 
-            /* 50Hz 工频防频闪 AE：30fps 满帧=33.3ms，10ms 对应 0.30*max_exp；
-             * 曝光 >=10ms 时量化到 10ms/20ms/30ms 整数倍，由连续模拟增益吸收细调，彻底消除室内灯管滚动频闪。
-             */
+            /* 50Hz 工频防频闪 + 低 ISO 优先 AE：30fps 满帧=33.3ms，10/20/30ms 整数倍抗灯管频闪；
+             * 拐点增益压低至 2x，优先拉长快门至 30ms 再提升 ISO，直接降低室内高增益原始噪点。 */
             double target_g = 165.0;
             if (dev->sensor_fd >= 0 && avg_g > 0.5) {
-                double raw_ratio = std::clamp(target_g / avg_g, 0.75, 1.35);
+                double raw_ratio = std::clamp(target_g / avg_g, 0.70, 1.40);
                 if (raw_ratio < 0.90 || raw_ratio > 1.10) {
-                    double ratio = 1.0 + 0.55 * (raw_ratio - 1.0);
+                    double ae_damp = fast_startup ? 0.72 : 0.55;
+                    double ratio = 1.0 + ae_damp * (raw_ratio - 1.0);
                     double total_ev = (double)isp.cur_exp * (double)isp.cur_gain * ratio;
                     int32_t band10 = std::max(isp.min_exp, (int32_t)lround((double)isp.max_exp * 0.30));
                     int32_t exp_10ms = std::clamp(band10, isp.min_exp, isp.max_exp);
                     int32_t exp_20ms = std::clamp(band10 * 2, isp.min_exp, isp.max_exp);
                     int32_t exp_30ms = std::clamp(band10 * 3, isp.min_exp, isp.max_exp);
-                    double knee_gain = (double)std::min(isp.max_gain, isp.min_gain * 4);
+                    double knee_gain = (double)std::min(isp.max_gain, isp.min_gain * 2);
                     int32_t new_exp = isp.cur_exp;
                     int32_t new_gain = isp.cur_gain;
 
                     if (total_ev <= (double)exp_10ms * (double)isp.min_gain) {
-                        /* 强光室外：曝光 <10ms，优先降快门 */
                         new_gain = isp.min_gain;
                         new_exp = (int32_t)std::clamp(total_ev / (double)new_gain,
                                                       (double)isp.min_exp, (double)exp_10ms);
-                    } else if (total_ev <= (double)exp_10ms * (double)isp.min_gain * 2.0) {
+                    } else if (total_ev <= (double)exp_10ms * (double)isp.min_gain * 1.5) {
                         new_exp = exp_10ms;
                         new_gain = (int32_t)std::clamp(total_ev / (double)new_exp,
                                                        (double)isp.min_gain, (double)isp.max_gain);
@@ -891,6 +945,7 @@ private:
                     }
                 }
             }
+            save_cached_3a(dev->cam_id, isp);
         }
 
         if (st[6] > 0) {
@@ -954,9 +1009,12 @@ private:
             if (vkDeviceWaitIdle_) vkDeviceWaitIdle_(device_);
             destroy_buf(raw_buf_);
             destroy_buf(stats_buf_);
+            destroy_buf(calib_buf_);
             destroy_buf(rgba_p1_);
             destroy_buf(rgba_p2_);
+            destroy_buf(rgba_prev_);
             destroy_buf(out_buf_);
+            prev_valid_ = false;
             if (pipe_p1_ != VK_NULL_HANDLE && vkDestroyPipeline_) vkDestroyPipeline_(device_, pipe_p1_, nullptr);
             if (pipe_p2_ != VK_NULL_HANDLE && vkDestroyPipeline_) vkDestroyPipeline_(device_, pipe_p2_, nullptr);
             if (pipe_p3_ != VK_NULL_HANDLE && vkDestroyPipeline_) vkDestroyPipeline_(device_, pipe_p3_, nullptr);
@@ -964,7 +1022,7 @@ private:
             if (pl_p2_ != VK_NULL_HANDLE && vkDestroyPipelineLayout_) vkDestroyPipelineLayout_(device_, pl_p2_, nullptr);
             if (pl_p3_ != VK_NULL_HANDLE && vkDestroyPipelineLayout_) vkDestroyPipelineLayout_(device_, pl_p3_, nullptr);
             if (desc_pool_ != VK_NULL_HANDLE && vkDestroyDescriptorPool_) vkDestroyDescriptorPool_(device_, desc_pool_, nullptr);
-            if (dsl3_ != VK_NULL_HANDLE && vkDestroyDescriptorSetLayout_) vkDestroyDescriptorSetLayout_(device_, dsl3_, nullptr);
+            if (dsl4_ != VK_NULL_HANDLE && vkDestroyDescriptorSetLayout_) vkDestroyDescriptorSetLayout_(device_, dsl4_, nullptr);
             if (dsl2_ != VK_NULL_HANDLE && vkDestroyDescriptorSetLayout_) vkDestroyDescriptorSetLayout_(device_, dsl2_, nullptr);
             if (fence_ != VK_NULL_HANDLE && vkDestroyFence_) vkDestroyFence_(device_, fence_, nullptr);
             if (cmd_pool_ != VK_NULL_HANDLE && vkDestroyCommandPool_) vkDestroyCommandPool_(device_, cmd_pool_, nullptr);
@@ -997,7 +1055,7 @@ private:
     VkCommandBuffer cmd_buf_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
 
-    VkDescriptorSetLayout dsl3_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl4_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl2_ = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet ds_p1_ = VK_NULL_HANDLE;
@@ -1013,9 +1071,15 @@ private:
 
     GpuBuf raw_buf_;
     GpuBuf stats_buf_;
+    GpuBuf calib_buf_;
     GpuBuf rgba_p1_;
     GpuBuf rgba_p2_;
+    GpuBuf rgba_prev_;
     GpuBuf out_buf_;
+    bool prev_valid_ = false;
+    int prev_cam_id_ = -1;
+    uint32_t prev_w_ = 0;
+    uint32_t prev_h_ = 0;
 
     PFN_vkDestroyInstance vkDestroyInstance_ = nullptr;
     PFN_vkEnumeratePhysicalDevices vkEnumeratePhysicalDevices_ = nullptr;

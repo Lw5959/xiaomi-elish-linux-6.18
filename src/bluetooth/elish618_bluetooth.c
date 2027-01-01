@@ -563,10 +563,70 @@ static binder_status_t hci_on_transact(AIBinder* binder, transaction_code_t code
     }
 }
 
+/*
+ * vendor.xiaomi.hw.touchfeature.ITouchFeature V1 交易码（核对自本机 vendor.xiaomi.hw.touchfeature-V1-ndk.so）
+ * 直接通过 /dev/xiaomi-touch ioctl 对接 nt36523_ts 内核驱动，实现游戏触控、灵敏度、方向与笔开关。
+ */
+#define XIAOMI_TOUCH_DEV_PATH "/dev/xiaomi-touch"
+#define XIAOMI_TOUCH_BUF_INTS 256
+#define XIAOMI_TOUCH_IOC_MAGIC 'T'
+
+enum {
+    TF_IOC_SET_CUR_VALUE  = 0,
+    TF_IOC_GET_CUR_VALUE  = 1,
+    TF_IOC_GET_DEF_VALUE  = 2,
+    TF_IOC_GET_MIN_VALUE  = 3,
+    TF_IOC_GET_MAX_VALUE  = 4,
+    TF_IOC_GET_MODE_VALUE = 5,
+    TF_IOC_RESET_MODE     = 6,
+    TF_IOC_SET_LONG_VALUE = 7,
+};
+
+enum {
+    TX_TF_GET_MODE_CUR_VALUE        = FIRST_CALL_TRANSACTION + 0,
+    TX_TF_GET_MODE_DEFAULT_VALUE    = FIRST_CALL_TRANSACTION + 1,
+    TX_TF_GET_MODE_MAX_VALUE        = FIRST_CALL_TRANSACTION + 2,
+    TX_TF_GET_MODE_MIN_VALUE        = FIRST_CALL_TRANSACTION + 3,
+    TX_TF_GET_MODE_VALUE            = FIRST_CALL_TRANSACTION + 4,
+    TX_TF_GET_TOUCH_EVENT           = FIRST_CALL_TRANSACTION + 5,
+    TX_TF_MODE_RESET                = FIRST_CALL_TRANSACTION + 6,
+    TX_TF_SET_MODE_LONG_VALUE       = FIRST_CALL_TRANSACTION + 7,
+    TX_TF_SET_MODE_VALUE            = FIRST_CALL_TRANSACTION + 8,
+    TX_TF_GET_MODE_CUR_VALUE_STRING = FIRST_CALL_TRANSACTION + 9,
+    TX_TF_GET_MODE_WHITE_LIST       = FIRST_CALL_TRANSACTION + 10,
+    TX_TF_REGISTER_CALLBACK         = FIRST_CALL_TRANSACTION + 11,
+    TX_TF_UNREGISTER_CALLBACK       = FIRST_CALL_TRANSACTION + 12,
+    TX_TF_SET_MODE_PACKAGE_NAME     = FIRST_CALL_TRANSACTION + 13,
+};
+
+static int tf_ioctl_call(unsigned int cmd_nr, int32_t buf[XIAOMI_TOUCH_BUF_INTS]) {
+    int fd = open(XIAOMI_TOUCH_DEV_PATH, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    unsigned long req = _IO(XIAOMI_TOUCH_IOC_MAGIC, cmd_nr);
+    int rc = ioctl(fd, req, buf);
+    int err = (rc < 0) ? -errno : 0;
+    close(fd);
+    return err;
+}
+
+static bool tf_int32_vec_alloc(void* arrayData, int32_t length, int32_t** outBuffer) {
+    struct { int32_t* data; int32_t len; }* v = arrayData;
+    if (length <= 0) {
+        v->data = NULL;
+        v->len = 0;
+        *outBuffer = NULL;
+        return true;
+    }
+    v->data = calloc((size_t)length, sizeof(int32_t));
+    if (!v->data) return false;
+    v->len = length;
+    *outBuffer = v->data;
+    return true;
+}
+
 static binder_status_t tf_on_transact(AIBinder* binder, transaction_code_t code,
                                       const AParcel* in, AParcel* out) {
     (void)binder;
-    (void)in;
 
     if (code == TX_GET_INTERFACE_VERSION) {
         binder_status_t st = write_ok_header(out);
@@ -580,31 +640,107 @@ static binder_status_t tf_on_transact(AIBinder* binder, transaction_code_t code,
     }
 
     switch (code) {
-    /* getModeCurValue/Default/Max/Min, modeReset, setModeLongValue, setModeValue, register/unregisterCallback */
-    case FIRST_CALL_TRANSACTION + 0:
-    case FIRST_CALL_TRANSACTION + 1:
-    case FIRST_CALL_TRANSACTION + 2:
-    case FIRST_CALL_TRANSACTION + 3:
-    case FIRST_CALL_TRANSACTION + 6:
-    case FIRST_CALL_TRANSACTION + 7:
-    case FIRST_CALL_TRANSACTION + 8:
-    case FIRST_CALL_TRANSACTION + 11:
-    case FIRST_CALL_TRANSACTION + 12: {
+    case TX_TF_GET_MODE_CUR_VALUE:
+    case TX_TF_GET_MODE_DEFAULT_VALUE:
+    case TX_TF_GET_MODE_MAX_VALUE:
+    case TX_TF_GET_MODE_MIN_VALUE:
+    case TX_TF_MODE_RESET: {
+        int32_t touch_id = 0, mode = 0;
+        if (AParcel_readInt32(in, &touch_id) != STATUS_OK ||
+            AParcel_readInt32(in, &mode) != STATUS_OK) {
+            return STATUS_BAD_VALUE;
+        }
+        int32_t buf[XIAOMI_TOUCH_BUF_INTS] = { 0 };
+        buf[0] = mode;
+        unsigned int cmd_nr = TF_IOC_GET_CUR_VALUE;
+        if (code == TX_TF_GET_MODE_DEFAULT_VALUE) cmd_nr = TF_IOC_GET_DEF_VALUE;
+        else if (code == TX_TF_GET_MODE_MAX_VALUE) cmd_nr = TF_IOC_GET_MAX_VALUE;
+        else if (code == TX_TF_GET_MODE_MIN_VALUE) cmd_nr = TF_IOC_GET_MIN_VALUE;
+        else if (code == TX_TF_MODE_RESET) cmd_nr = TF_IOC_RESET_MODE;
+
+        int32_t ans = (touch_id == 0 && tf_ioctl_call(cmd_nr, buf) == 0) ? buf[0] : 0;
+        binder_status_t st = write_ok_header(out);
+        if (st != STATUS_OK) return st;
+        return AParcel_writeInt32(out, ans);
+    }
+    case TX_TF_SET_MODE_VALUE: {
+        int32_t touch_id = 0, mode = 0, value = 0;
+        if (AParcel_readInt32(in, &touch_id) != STATUS_OK ||
+            AParcel_readInt32(in, &mode) != STATUS_OK ||
+            AParcel_readInt32(in, &value) != STATUS_OK) {
+            return STATUS_BAD_VALUE;
+        }
+        int32_t buf[XIAOMI_TOUCH_BUF_INTS] = { 0 };
+        buf[0] = mode;
+        buf[1] = value;
+        int32_t ans = (touch_id == 0 && tf_ioctl_call(TF_IOC_SET_CUR_VALUE, buf) == 0) ? buf[0] : 0;
+        binder_status_t st = write_ok_header(out);
+        if (st != STATUS_OK) return st;
+        return AParcel_writeInt32(out, ans);
+    }
+    case TX_TF_SET_MODE_LONG_VALUE: {
+        int32_t touch_id = 0, mode = 0, vlen = 0;
+        struct { int32_t* data; int32_t len; } arr = { NULL, 0 };
+        if (AParcel_readInt32(in, &touch_id) != STATUS_OK ||
+            AParcel_readInt32(in, &mode) != STATUS_OK ||
+            AParcel_readInt32(in, &vlen) != STATUS_OK ||
+            AParcel_readInt32Array(in, &arr, tf_int32_vec_alloc) != STATUS_OK) {
+            free(arr.data);
+            return STATUS_BAD_VALUE;
+        }
+        int32_t buf[XIAOMI_TOUCH_BUF_INTS] = { 0 };
+        int32_t n = arr.len;
+        if (vlen > 0 && vlen < n) n = vlen;
+        if (n > XIAOMI_TOUCH_BUF_INTS - 2) n = XIAOMI_TOUCH_BUF_INTS - 2;
+        buf[0] = mode;
+        buf[1] = n;
+        for (int32_t i = 0; i < n; i++) buf[2 + i] = arr.data[i];
+        free(arr.data);
+        int32_t ans = (touch_id == 0 && tf_ioctl_call(TF_IOC_SET_LONG_VALUE, buf) == 0) ? buf[0] : 0;
+        binder_status_t st = write_ok_header(out);
+        if (st != STATUS_OK) return st;
+        return AParcel_writeInt32(out, ans);
+    }
+    case TX_TF_GET_MODE_VALUE: {
+        int32_t touch_id = 0, mode = 0;
+        if (AParcel_readInt32(in, &touch_id) != STATUS_OK ||
+            AParcel_readInt32(in, &mode) != STATUS_OK) {
+            return STATUS_BAD_VALUE;
+        }
+        int32_t buf[XIAOMI_TOUCH_BUF_INTS] = { 0 };
+        buf[0] = mode;
+        binder_status_t st = write_ok_header(out);
+        if (st != STATUS_OK) return st;
+        if (touch_id == 0 && tf_ioctl_call(TF_IOC_GET_MODE_VALUE, buf) == 0) {
+            return AParcel_writeInt32Array(out, buf, 4);
+        }
+        return AParcel_writeInt32Array(out, NULL, 0);
+    }
+    case TX_TF_REGISTER_CALLBACK:
+    case TX_TF_UNREGISTER_CALLBACK: {
         binder_status_t st = write_ok_header(out);
         if (st != STATUS_OK) return st;
         return AParcel_writeInt32(out, 0);
     }
-    /* getModeValue -> int32[] */
-    case FIRST_CALL_TRANSACTION + 4: {
+    case TX_TF_GET_MODE_CUR_VALUE_STRING: {
+        int32_t touch_id = 0, mode = 0;
+        if (AParcel_readInt32(in, &touch_id) != STATUS_OK ||
+            AParcel_readInt32(in, &mode) != STATUS_OK) {
+            return STATUS_BAD_VALUE;
+        }
+        int32_t buf[XIAOMI_TOUCH_BUF_INTS] = { 0 };
+        buf[0] = mode;
+        char sbuf[32] = "0";
+        if (touch_id == 0 && tf_ioctl_call(TF_IOC_GET_CUR_VALUE, buf) == 0) {
+            snprintf(sbuf, sizeof(sbuf), "%d", buf[0]);
+        }
         binder_status_t st = write_ok_header(out);
         if (st != STATUS_OK) return st;
-        return AParcel_writeInt32Array(out, NULL, 0);
+        return AParcel_writeString(out, sbuf, (int32_t)strlen(sbuf));
     }
-    /* getTouchEvent, getModeCurValueString, getModeWhiteList, setModePackageName -> String */
-    case FIRST_CALL_TRANSACTION + 5:
-    case FIRST_CALL_TRANSACTION + 9:
-    case FIRST_CALL_TRANSACTION + 10:
-    case FIRST_CALL_TRANSACTION + 13: {
+    case TX_TF_GET_TOUCH_EVENT:
+    case TX_TF_GET_MODE_WHITE_LIST:
+    case TX_TF_SET_MODE_PACKAGE_NAME: {
         binder_status_t st = write_ok_header(out);
         if (st != STATUS_OK) return st;
         return AParcel_writeString(out, "", 0);
@@ -643,7 +779,7 @@ int main(void) {
     if (tf_st != STATUS_OK) {
         ALOGW("AServiceManager_addService(%s) failed: %d", kTfInstance, tf_st);
     } else {
-        ALOGI("registered %s compatibility stub", kTfInstance);
+        ALOGI("registered %s (/dev/xiaomi-touch bridge)", kTfInstance);
     }
 
     ALOGI("registered %s successfully", kHciInstance);

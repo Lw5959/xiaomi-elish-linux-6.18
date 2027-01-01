@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * 修复主线 sm8250.dtsi 中 Venus 电源域缺失 MMCX 与 OPP 频率未除分频比的问题：
+ * video_cc_mvs0_clk(÷3) 与 video_cc_mvs0c_clk(÷2) 共用 video_cc_mvs0_clk_src，
+ * 硬件逻辑供电轨为 MMCX、存储保持轨为 MX。主线原表填了分频前 RCG 频率
+ * (720M–1332M) 且漏绑 MMCX，导致最低 OPP 也会将 PLL 拉满至 1332MHz
+ * (mvs0=444MHz / mvs0c=666MHz NOM 满频) 而 MMCX 停在 LOW_SVS(64)，
+ * 引发 Venus VPP 欠压挂死与频繁硬件复位。
+ */
+
+&venus {
+	power-domains = <&videocc MVS0C_GDSC>,
+			<&videocc MVS0_GDSC>,
+			<&rpmhpd RPMHPD_MMCX>,
+			<&rpmhpd RPMHPD_MX>;
+	power-domain-names = "venus", "vcodec0", "mmcx", "mx";
+};
+
+&venus_opp_table {
+	/delete-node/ opp-720000000;
+	/delete-node/ opp-1014000000;
+	/delete-node/ opp-1098000000;
+	/delete-node/ opp-1332000000;
+
+	opp-240000000 {
+		opp-hz = /bits/ 64 <240000000>;
+		required-opps = <&rpmhpd_opp_low_svs>, <&rpmhpd_opp_svs>;
+	};
+
+	opp-338000000 {
+		opp-hz = /bits/ 64 <338000000>;
+		required-opps = <&rpmhpd_opp_svs>, <&rpmhpd_opp_svs>;
+	};
+
+	opp-366000000 {
+		opp-hz = /bits/ 64 <366000000>;
+		required-opps = <&rpmhpd_opp_svs_l1>, <&rpmhpd_opp_svs_l1>;
+	};
+
+	opp-444000000 {
+		opp-hz = /bits/ 64 <444000000>;
+		required-opps = <&rpmhpd_opp_nom>, <&rpmhpd_opp_nom>;
+	};
+};

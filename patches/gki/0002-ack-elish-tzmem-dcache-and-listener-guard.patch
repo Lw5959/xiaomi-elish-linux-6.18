@@ -1,0 +1,69 @@
+From: elish-6.18 <elish@release>
+Subject: [PATCH] ack-gki: invalidate linear-map dcache alias in qcom_tzmem and bound elish listener loop
+
+1. drivers/firmware/qcom/qcom_tzmem.c: ACK gki_defconfig enables
+   CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y, so dma_alloc_coherent() allocates CMA/system
+   pages zeroed via the cacheable linear map while arch_dma_prep_coherent() only
+   cleans without invalidating. Invalidate the linear-map alias in
+   qcom_tzmem_pool_add_memory() so SM8250 QSEE (cacheable S-EL1/EL3 reads) never
+   hits stale all-zero L2/L3 cache lines when reading QSEECom requests or extended
+   SCM args (such as Gatekeeper verify).
+2. drivers/firmware/qcom/qcom_scm.c: log missing listener IDs and cap iterations
+   in elish_complete_listeners() to prevent unbounded busy-loops under
+   qcom_scm_qseecom_call_lock.
+
+--- a/drivers/firmware/qcom/qcom_tzmem.c
++++ b/drivers/firmware/qcom/qcom_tzmem.c
+@@ -7,6 +7,9 @@
+ 
+ #include <linux/bug.h>
+ #include <linux/cleanup.h>
++#ifdef CONFIG_ARM64
++#include <asm/cacheflush.h>
++#endif
+ #include <linux/dma-mapping.h>
+ #include <linux/err.h>
+ #include <linux/firmware/qcom/qcom_tzmem.h>
+@@ -207,6 +210,16 @@
+ 					 &area->paddr, gfp);
+ 	if (!area->vaddr)
+ 		return -ENOMEM;
++#ifdef CONFIG_ARM64
++	/* GKI 开启 CONFIG_INIT_ON_ALLOC_DEFAULT_ON 后，CMA/页分配通过可缓存线性映射
++	 * 清零页面并把全零缓存行留在共享 L2/L3，而 arch_dma_prep_coherent 仅做 clean
++	 * 不做 invalidate；在此失效线性映射别名，避免 SM8250 QSEE 可缓存读取到陈旧零值。 */
++	if (pfn_valid(PHYS_PFN(area->paddr))) {
++		unsigned long start = (unsigned long)phys_to_virt(area->paddr);
++
++		dcache_inval_poc(start, start + area->size);
++	}
++#endif
+ 
+ 	ret = qcom_tzmem_init_area(area);
+ 	if (ret) {
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -1856,6 +1856,7 @@
+ static int elish_complete_listeners(struct qcom_scm_qseecom_resp *res)
+ {
+ 	int error = 0;
++	int iter = 0;
+ 
+ 	/* 4.19 对 INCOMPLETE 以 data 的低 32 位查找监听器。安全端此时仍
+ 	 * 持有应用缓冲，无论监听结果如何，都必须回复并等到本次事务结束。
+@@ -1872,7 +1873,15 @@
+ 		struct qcom_elish_listener *l;
+ 		int ret;
+ 
++		if (++iter > 64) {
++			dev_err(__scm->dev, "elish listener loop limit exceeded (id=%u type=%#llx)\n",
++				id, res->resp_type);
++			return -ETIMEDOUT;
++		}
+ 		l = xa_load(&elish_listeners, id);
++		if (!l)
++			dev_warn_ratelimited(__scm->dev, "elish missing listener id=%u type=%#llx\n",
++					     id, res->resp_type);
+ 		dma_rmb();
+ 		if (l && !l->dispatch(l))
+ 			reply.args[1] = QSEECOM_RESULT_SUCCESS;

@@ -1,0 +1,25 @@
+From: elish-6.18.32 <elish@local>
+Subject: [PATCH] media: i2c: dw9714: enable hardware LSC damping slope to eliminate VCM buzz
+
+Mainline dw9714 uses DW9714_DEFAULT_S = 0x0 (Linear Slope Control disabled),
+causing sharp current steps and audible mechanical resonance/buzz on the
+Xiaomi Pad 5 Pro (elish) rear OV13B10 VCM actuator during focus moves and
+power-down parking. Enable LSC mode (S[3:2]=01: 1 LSB/step, S[1:0]=01:
+100 us/step, 0x5) for smooth hardware damping.
+
+---
+ drivers/media/i2c/dw9714.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/dw9714.c b/drivers/media/i2c/dw9714.c
+--- a/drivers/media/i2c/dw9714.c
++++ b/drivers/media/i2c/dw9714.c
+@@ -30,7 +30,7 @@
+  * S[3:2] = 0x00, codes per step for "Linear Slope Control"
+  * S[1:0] = 0x00, step period
+  */
+-#define DW9714_DEFAULT_S 0x0
++#define DW9714_DEFAULT_S 0x5
+ #define DW9714_VAL(data, s) ((data) << 4 | (s))
+ 
+ /* dw9714 device structure */

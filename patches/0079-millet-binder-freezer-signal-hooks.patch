@@ -1,0 +1,464 @@
+From: Xiaomi elish 6.18.32 Port <elish@local>
+Subject: [PATCH] millet: port binder, legacy freezer and signal hooks to 6.18.32
+
+从 MiCode/Xiaomi_Kernel_OpenSource (elish-r-oss) 移植 millet 内核埋点到主线
+Linux 6.18.32，并针对 6.18 并发与冻结快路径加固：
+- drivers/android/binder.c: 事务回复/发起/等待上报（加 frozen_task_group 快路径、
+  t->lock + get_task_struct 防 UAF 与 src/dst 空指针保护）、BINDER_ST_TYPE 状态查询
+  与 hook 注册、binder_buff_owner()（适配 6.18.32 binder_thread 无 task 成员）
+- drivers/android/binder_alloc.{c,h}: 异步缓冲区预警上报 (BINDER_BUFF_WARN)
+- kernel/cgroup/legacy_freezer.c: cgroup v1 freezer can_attach/cancel_attach 钩子
+- kernel/signal.c: 进程查杀信号上报 (SIG_TYPE，加 priv 空检查与冻结快路径) 与 signals_init 注册
+
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -67,6 +67,7 @@
+ #include <linux/task_work.h>
+ #include <linux/sizes.h>
+ #include <linux/ktime.h>
++#include <linux/millet.h>
+ 
+ #include <kunit/visibility.h>
+ 
+@@ -3185,6 +3186,22 @@
+ 		target_proc = target_thread->proc;
+ 		target_proc->tmp_ref++;
+ 		binder_inner_proc_unlock(target_thread->proc);
++#ifdef CONFIG_MILLET
++		if (target_proc && target_proc->tsk &&
++		    frozen_task_group(target_proc->tsk) &&
++		    task_uid(target_proc->tsk).val <= frozen_uid_min) {
++			struct millet_data data;
++
++			memset(&data, 0, sizeof(data));
++			data.pri[0] = BINDER_REPLY;
++			data.mod.k_priv.binder.trans.src_task = proc->tsk;
++			data.mod.k_priv.binder.trans.caller_tid = thread->pid;
++			data.mod.k_priv.binder.trans.dst_task = target_proc->tsk;
++			data.mod.k_priv.binder.trans.tf_oneway = tr->flags & TF_ONE_WAY;
++			data.mod.k_priv.binder.trans.code = tr->code;
++			millet_sendmsg(BINDER_TYPE, target_proc->tsk, &data);
++		}
++#endif
+ 	} else {
+ 		if (tr->target.handle) {
+ 			struct binder_ref *ref;
+@@ -3245,6 +3262,23 @@
+ 			return_error_line = __LINE__;
+ 			goto err_invalid_target_handle;
+ 		}
++#ifdef CONFIG_MILLET
++		if (target_proc && target_proc->tsk &&
++		    frozen_task_group(target_proc->tsk) &&
++		    task_uid(target_proc->tsk).val > frozen_uid_min &&
++		    proc->pid != target_proc->pid) {
++			struct millet_data data;
++
++			memset(&data, 0, sizeof(data));
++			data.pri[0] = BINDER_TRANS;
++			data.mod.k_priv.binder.trans.src_task = proc->tsk;
++			data.mod.k_priv.binder.trans.caller_tid = thread->pid;
++			data.mod.k_priv.binder.trans.dst_task = target_proc->tsk;
++			data.mod.k_priv.binder.trans.tf_oneway = tr->flags & TF_ONE_WAY;
++			data.mod.k_priv.binder.trans.code = tr->code;
++			millet_sendmsg(BINDER_TYPE, target_proc->tsk, &data);
++		}
++#endif
+ 		if (security_binder_transaction(proc->cred,
+ 						target_proc->cred) < 0) {
+ 			binder_txn_error("%d:%d transaction credentials failed\n",
+@@ -4645,6 +4679,10 @@
+ {
+ 	DEFINE_WAIT(wait);
+ 	struct binder_proc *proc = thread->proc;
++#ifdef CONFIG_MILLET
++	struct binder_transaction *t;
++	struct binder_proc *target_proc;
++#endif
+ 	int ret = 0;
+ 
+ 	binder_inner_proc_lock(proc);
+@@ -4652,6 +4690,34 @@
+ 		prepare_to_wait(&thread->wait, &wait, TASK_INTERRUPTIBLE|TASK_FREEZABLE);
+ 		if (binder_has_work_ilocked(thread, do_proc_work))
+ 			break;
++#ifdef CONFIG_MILLET
++		t = thread->transaction_stack;
++		if (t && !(t->flags & TF_ONE_WAY)) {
++			struct task_struct *dst_tsk = NULL;
++			struct millet_data data;
++
++			spin_lock(&t->lock);
++			target_proc = t->to_proc;
++			if (target_proc && target_proc->tsk &&
++			    frozen_task_group(target_proc->tsk) &&
++			    task_uid(target_proc->tsk).val <= frozen_uid_min &&
++			    proc->pid != target_proc->pid) {
++				memset(&data, 0, sizeof(data));
++				data.pri[0] = BINDER_THREAD_HAS_WORK;
++				data.mod.k_priv.binder.trans.src_task = proc->tsk;
++				data.mod.k_priv.binder.trans.caller_tid = thread->pid;
++				data.mod.k_priv.binder.trans.dst_task = target_proc->tsk;
++				data.mod.k_priv.binder.trans.tf_oneway = t->flags & TF_ONE_WAY;
++				data.mod.k_priv.binder.trans.code = t->code;
++				dst_tsk = get_task_struct(target_proc->tsk);
++			}
++			spin_unlock(&t->lock);
++			if (dst_tsk) {
++				millet_sendmsg(BINDER_TYPE, dst_tsk, &data);
++				put_task_struct(dst_tsk);
++			}
++		}
++#endif
+ 		if (do_proc_work)
+ 			list_add(&thread->waiting_thread_node,
+ 				 &proc->waiting_threads);
+@@ -7088,6 +7154,158 @@
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_MILLET
++static enum BINDER_STAT query_binder_stats(struct binder_proc *proc)
++{
++	struct rb_node *n = NULL;
++	struct binder_thread *thread = NULL;
++	struct millet_data data;
++	struct task_struct *tsk;
++	int uid = 0;
++
++	memset(&data, 0, sizeof(data));
++	if (proc->tsk)
++		uid = task_uid(proc->tsk).val;
++	data.uid = uid;
++
++	binder_inner_proc_lock(proc);
++	if (proc->tsk && !binder_worklist_empty_ilocked(&proc->todo)) {
++		data.mod.k_priv.binder.stat.task = proc->tsk;
++		data.mod.k_priv.binder.stat.pid = task_pid_nr(proc->tsk);
++		data.mod.k_priv.binder.stat.reason = BINDER_PROC_IN_BUSY;
++		goto busy;
++	}
++
++	for (n = rb_first(&proc->threads); n != NULL; n = rb_next(n)) {
++		thread = rb_entry(n, struct binder_thread, rb_node);
++		if (thread->is_dead || !proc->tsk)
++			continue;
++
++		if (!binder_worklist_empty_ilocked(&thread->todo)) {
++			data.mod.k_priv.binder.stat.task = proc->tsk;
++			data.mod.k_priv.binder.stat.tid = thread->pid;
++			data.mod.k_priv.binder.stat.pid = proc->pid;
++			data.mod.k_priv.binder.stat.reason = BINDER_THREAD_IN_BUSY;
++			goto busy;
++		}
++
++		if (!thread->transaction_stack)
++			continue;
++
++		spin_lock(&thread->transaction_stack->lock);
++		if (thread->transaction_stack->to_thread == thread) {
++			data.mod.k_priv.binder.stat.task = proc->tsk;
++			data.mod.k_priv.binder.stat.tid = thread->pid;
++			data.mod.k_priv.binder.stat.pid = proc->pid;
++			data.mod.k_priv.binder.stat.reason = BINDER_IN_TRANSACTION;
++			spin_unlock(&thread->transaction_stack->lock);
++			goto busy;
++		}
++		spin_unlock(&thread->transaction_stack->lock);
++	}
++
++	binder_inner_proc_unlock(proc);
++	return BINDER_IN_IDLE;
++busy:
++	tsk = data.mod.k_priv.binder.stat.task;
++	binder_inner_proc_unlock(proc);
++	millet_sendmsg(BINDER_ST_TYPE, tsk, &data);
++	return data.mod.k_priv.binder.stat.reason;
++}
++
++static void binder_recv_hook(void *data, unsigned int len)
++{
++	struct millet_userconf *payload = (struct millet_userconf *)data;
++	int uid = payload->mod.u_priv.binder_st.uid;
++	struct binder_proc *proc;
++	bool idle_f = true;
++	struct millet_data sdata;
++
++	memset(&sdata, 0, sizeof(sdata));
++	mutex_lock(&binder_procs_lock);
++	hlist_for_each_entry(proc, &binder_procs, proc_node) {
++		if (proc != NULL && proc->tsk &&
++		    task_uid(proc->tsk).val == uid) {
++			if (query_binder_stats(proc) != BINDER_IN_IDLE)
++				idle_f = false;
++		}
++	}
++
++	sdata.mod.k_priv.binder.stat.task = current;
++	sdata.mod.k_priv.binder.stat.reason =
++		idle_f ? BINDER_IN_IDLE : BINDER_IN_BUSY;
++	sdata.uid = uid;
++	millet_sendmsg(BINDER_ST_TYPE, current, &sdata);
++	mutex_unlock(&binder_procs_lock);
++}
++
++static int binder_sendmsg(struct task_struct *tsk,
++			  struct millet_data *data, struct millet_sock *sk)
++{
++	int ret = 0;
++	struct task_struct *src_task;
++	struct task_struct *dst_task;
++
++	if (!sk || !data || !tsk) {
++		pr_err("%s input invalid\n", __func__);
++		return RET_ERR;
++	}
++
++	src_task = (struct task_struct *)data->mod.k_priv.binder.trans.src_task;
++	dst_task = (struct task_struct *)data->mod.k_priv.binder.trans.dst_task;
++	if (!src_task || !dst_task)
++		return RET_ERR;
++
++	data->msg_type = MSG_TO_USER;
++	data->owner = BINDER_TYPE;
++	data->mod.k_priv.binder.trans.caller_pid = task_pid_nr(src_task);
++	data->mod.k_priv.binder.trans.caller_uid = task_uid(src_task).val;
++	data->mod.k_priv.binder.trans.dst_pid = task_pid_nr(dst_task);
++	data->uid = task_uid(dst_task).val;
++
++	if (frozen_task_group(tsk))
++		ret = millet_sendto_user(tsk, data, sk);
++
++	return ret;
++}
++
++static void binder_init_millet(struct millet_sock *sk)
++{
++	if (sk)
++		sk->mod[BINDER_TYPE].monitor = BINDER_TYPE;
++}
++
++static int binder_st_sendmsg(struct task_struct *tsk,
++			     struct millet_data *data, struct millet_sock *sk)
++{
++	if (!sk || !data || !tsk) {
++		pr_err("%s input invalid\n", __func__);
++		return RET_ERR;
++	}
++
++	data->msg_type = MSG_TO_USER;
++	data->owner = BINDER_ST_TYPE;
++	return millet_sendto_user(tsk, data, sk);
++}
++
++static void binder_st_init_millet(struct millet_sock *sk)
++{
++	if (sk)
++		sk->mod[BINDER_ST_TYPE].monitor = BINDER_TYPE;
++}
++
++struct task_struct *binder_buff_owner(struct binder_alloc *alloc)
++{
++	struct binder_proc *proc;
++
++	if (!alloc)
++		return NULL;
++
++	proc = container_of(alloc, struct binder_proc, alloc);
++	return proc->tsk;
++}
++#endif
++
+ static int __init binder_init(void)
+ {
+ 	int ret;
+@@ -7144,6 +7362,13 @@
+ 	if (ret)
+ 		goto err_init_binderfs_failed;
+ 
++#ifdef CONFIG_MILLET
++	register_millet_hook(BINDER_TYPE, NULL,
++			     binder_sendmsg, binder_init_millet);
++	register_millet_hook(BINDER_ST_TYPE, binder_recv_hook,
++			     binder_st_sendmsg, binder_st_init_millet);
++#endif
++
+ 	return ret;
+ 
+ err_init_binderfs_failed:
+--- a/drivers/android/binder_alloc.h
++++ b/drivers/android/binder_alloc.h
+@@ -129,6 +129,10 @@
+ 					   size_t offsets_size,
+ 					   size_t extra_buffers_size,
+ 					   int is_async);
++#ifdef CONFIG_MILLET
++struct task_struct;
++struct task_struct *binder_buff_owner(struct binder_alloc *alloc);
++#endif
+ void binder_alloc_init(struct binder_alloc *alloc);
+ int binder_alloc_shrinker_init(void);
+ void binder_alloc_shrinker_exit(void);
+--- a/drivers/android/binder_alloc.c
++++ b/drivers/android/binder_alloc.c
+@@ -26,6 +26,9 @@
+ #include <kunit/visibility.h>
+ #include "binder_alloc.h"
+ #include "binder_trace.h"
++#ifdef CONFIG_MILLET
++#include <linux/millet.h>
++#endif
+ 
+ static struct list_lru binder_freelist;
+ 
+@@ -525,6 +528,22 @@
+ 	unsigned long curr_last_page;
+ 	size_t buffer_size;
+ 
++#ifdef CONFIG_MILLET
++	if (is_async &&
++	    (alloc->free_async_space < WARN_AHEAD_MSGS * (size + sizeof(struct binder_buffer)) ||
++	     alloc->free_async_space < binder_warn_ahead_space)) {
++		struct millet_data data;
++		struct task_struct *owner = binder_buff_owner(alloc);
++
++		if (owner && frozen_task_group(owner)) {
++			memset(&data, 0, sizeof(data));
++			data.pri[0] = BINDER_BUFF_WARN;
++			data.mod.k_priv.binder.trans.dst_task = owner;
++			data.mod.k_priv.binder.trans.src_task = current;
++			millet_sendmsg(BINDER_TYPE, owner, &data);
++		}
++	}
++#endif
+ 	if (is_async && alloc->free_async_space < size) {
+ 		binder_alloc_debug(BINDER_DEBUG_BUFFER_ALLOC,
+ 			     "%d: binder_alloc_buf size %zd failed, no async space left\n",
+--- a/kernel/cgroup/legacy_freezer.c
++++ b/kernel/cgroup/legacy_freezer.c
+@@ -23,6 +23,7 @@
+ #include <linux/seq_file.h>
+ #include <linux/mutex.h>
+ #include <linux/cpu.h>
++#include <linux/millet.h>
+ 
+ /*
+  * A cgroup is freezing if any FREEZING flags are set.  FREEZING_SELF is
+@@ -450,6 +451,26 @@
+ 	return (bool)(freezer->state & CGROUP_FREEZING_PARENT);
+ }
+ 
++int __weak millet_can_attach(struct cgroup_taskset *tset)
++{
++	return 0;
++}
++
++int __weak millet_cancel_attach(struct cgroup_taskset *tset)
++{
++	return 0;
++}
++
++static int freezer_can_attach(struct cgroup_taskset *tset)
++{
++	return millet_can_attach(tset);
++}
++
++static void freezer_cancel_attach(struct cgroup_taskset *tset)
++{
++	millet_cancel_attach(tset);
++}
++
+ static struct cftype files[] = {
+ 	{
+ 		.name = "state",
+@@ -475,6 +496,8 @@
+ 	.css_online	= freezer_css_online,
+ 	.css_offline	= freezer_css_offline,
+ 	.css_free	= freezer_css_free,
++	.can_attach	= freezer_can_attach,
++	.cancel_attach	= freezer_cancel_attach,
+ 	.attach		= freezer_attach,
+ 	.fork		= freezer_fork,
+ 	.legacy_cftypes	= files,
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -47,6 +47,7 @@
+ #include <linux/cgroup.h>
+ #include <linux/audit.h>
+ #include <linux/sysctl.h>
++#include <linux/millet.h>
+ #include <uapi/linux/pidfd.h>
+ 
+ #define CREATE_TRACE_POINTS
+@@ -1265,6 +1266,19 @@
+ 	unsigned long flags;
+ 	int ret = -ESRCH;
+ 
++#ifdef CONFIG_MILLET
++	if ((sig == SIGKILL || sig == SIGTERM ||
++	     sig == SIGABRT || sig == SIGQUIT) &&
++	    frozen_task_group(p)) {
++		struct millet_data data;
++
++		memset(&data, 0, sizeof(data));
++		data.mod.k_priv.sig.caller_task = current;
++		data.mod.k_priv.sig.killed_task = p;
++		data.mod.k_priv.sig.reason = KILLED_BY_PRO;
++		millet_sendmsg(SIG_TYPE, p, &data);
++	}
++#endif
+ 	if (lock_task_sighand(p, &flags)) {
+ 		ret = send_signal_locked(sig, info, p, type);
+ 		unlock_task_sighand(p, &flags);
+@@ -5004,11 +5018,51 @@
+ early_initcall(init_signal_sysctls);
+ #endif /* CONFIG_SYSCTL */
+ 
++#ifdef CONFIG_MILLET
++static int last_report_task;
++
++static int signals_sendmsg(struct task_struct *tsk,
++			   struct millet_data *data, struct millet_sock *sk)
++{
++	int ret = 0;
++
++	if (!sk || !data || !tsk) {
++		pr_err("%s input invalid\n", __func__);
++		return RET_ERR;
++	}
++
++	data->mod.k_priv.sig.killed_pid = task_tgid_nr(tsk);
++	data->uid = task_uid(tsk).val;
++	data->msg_type = MSG_TO_USER;
++	data->owner = SIG_TYPE;
++
++	if (sk->mod[SIG_TYPE].priv && frozen_task_group(tsk) &&
++	    data->mod.k_priv.sig.killed_pid != *(int *)sk->mod[SIG_TYPE].priv) {
++		*(int *)sk->mod[SIG_TYPE].priv = data->mod.k_priv.sig.killed_pid;
++		ret = millet_sendto_user(tsk, data, sk);
++	}
++
++	return ret;
++}
++
++static void signals_init_millet(struct millet_sock *sk)
++{
++	if (sk) {
++		sk->mod[SIG_TYPE].monitor = SIG_TYPE;
++		sk->mod[SIG_TYPE].priv = (void *)&last_report_task;
++	}
++}
++#endif
++
+ void __init signals_init(void)
+ {
+ 	siginfo_buildtime_checks();
+ 
+ 	sigqueue_cachep = KMEM_CACHE(sigqueue, SLAB_PANIC | SLAB_ACCOUNT);
++#ifdef CONFIG_MILLET
++	register_millet_hook(SIG_TYPE, NULL,
++			     signals_sendmsg, signals_init_millet);
++#endif
+ }
+ 
+ #ifdef CONFIG_KGDB_KDB
